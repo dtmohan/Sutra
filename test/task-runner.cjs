@@ -496,6 +496,54 @@ async function invalidContinuationDoesNotDispatchAgain() {
   } finally {await subject.close();}
 }
 
+async function unchangedStageReturnsSavedPause() {
+  const subject = fixture();
+  try {
+    subject.control({stall_phase: 'CHILDREN'});
+    const client = subject.client(), {ticket, pending} = await start(subject, client);
+    const result = await pending;
+    assert(!result.error, result.error?.message);
+    const paused = result.value.data, initial = subject.seed.flow;
+    assert.equal(paused.flow_id, initial.flow_id);
+    assert.equal(paused.state, 'PAUSED');
+    assert.equal(paused.stop.status, 'unchanged_checkpoint');
+    assert.equal(paused.stop.checkpoint, initial.cursor);
+    assert.equal(paused.stop.resume_phase, 'CHILDREN');
+    assert.equal(paused.stop.runner_request_id, ticket.id);
+    assert.equal(paused.focused_flow.cursor, paused.cursor);
+    assert.equal(paused.continuation.kernel.decision, 'FIN');
+    assert.equal(paused.continuation.reason, paused.stop.error);
+    assert.equal(paused.continuation.next_event, null);
+    await assertKernelChain(subject, ticket, paused.continuation);
+    const stopped = subject.observe(), saved = savedFlow(stopped, paused.flow_id);
+    const original = savedFlow(subject.seed.observation, paused.flow_id);
+    assert.deepEqual(saved.usage, original.usage);
+    assert.deepEqual(saved.children, original.children);
+    assert.deepEqual(stopped.receipts, subject.seed.observation.receipts);
+    assert.deepEqual(subject.events().filter(row => row.kind === 'bridge_started').map(row => row.request.event),
+      ['step', 'runner_summary']);
+
+    client.dispose();
+    const reloaded = subject.client();
+    assert.equal((await reloaded.resume(ticket)).data.cursor, paused.cursor);
+    assert.deepEqual(subject.observe(), stopped);
+    subject.control({});
+    const retry = {...subject.seed.request, event: 'resume', tier: 'high', cursor: paused.cursor, binding: paused.binding};
+    const next = await start(subject, reloaded, retry), resumed = await next.pending;
+    assert(!resumed.error, resumed.error?.message);
+    assert.equal(resumed.value.data.state, 'DONE');
+    const after = subject.observe(), done = savedFlow(after, paused.flow_id);
+    assert.deepEqual(done.contract, original.contract);
+    assert.deepEqual(done.binding, original.binding);
+    assert.deepEqual(done.usage.limits, original.usage.limits);
+    assert(done.usage.used.calls > saved.usage.used.calls);
+    assert(after.invocations.some(row => row.model === 'fixture-large'));
+    assertPrefix(stopped, after);
+    assert(after.verified && after.audit_valid);
+    checks.push('An unchanged runnable step returns a saved pause once. Reload preserves it and explicit High resume completes the original review with its prior budget and receipts');
+  } finally {await subject.close();}
+}
+
 async function interruptedWriterAndExplicitModelSwitch() {
   const subject = fixture();
   try {
@@ -578,7 +626,7 @@ async function interruptedWriterAndExplicitModelSwitch() {
   assert.equal(taskRunner.waitObservation(shifted,waitPlan).condition,'remote-capacity:ram');
   const scenarios = [detachedCompletionAndReplay, stopQueued, hardwareWaitAndFreshRecovery, busyWaitAndReasonChange,
     stopWhileWaiting, restartSettledWaitingTask, unknownOutcomeProbeReturnsStoppedCheckpoint, revocationBeforeNextStep,
-    invalidContinuationDoesNotDispatchAgain, interruptedWriterAndExplicitModelSwitch];
+    invalidContinuationDoesNotDispatchAgain, unchangedStageReturnsSavedPause, interruptedWriterAndExplicitModelSwitch];
   const selected = new Set(process.argv.slice(2));
   for (const name of selected) assert(scenarios.some(run => run.name === name), 'Unknown runner scenario: ' + name);
   for (const run of scenarios) {

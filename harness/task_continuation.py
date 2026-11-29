@@ -60,7 +60,9 @@ def describe(flow, readiness=None):
             result.update(disposition='approval', reason='The next operation requires an explicit authorization decision.')
     elif state == 'PAUSED':
         stop = flow.get('stop') or {}
-        if stop.get('status') == 'evidence_bridge':
+        if stop.get('status') in ('unchanged_checkpoint', 'model_preparation_timeout'):
+            result['reason'] = stop['error']
+        elif stop.get('status') == 'evidence_bridge':
             result.update(disposition='evidence', reason='The saved request needs additional evidence.')
         elif stop.get('status') == 'provenance_confirmation' or stop.get('allocation_need'):
             result.update(disposition='approval', reason='The saved request needs an explicit scope or allocation decision.')
@@ -191,13 +193,29 @@ def check_request(s, request):
         from orchestration_flow import response
         current = response(s, request['flow_id'], _runner_poll=True)
     authorize(s, request, current)
+    if current and request.get('event', 'step') == 'step':
+        return current['continuation']
 
 
-def attach(s, root, request, flow):
-    """Anchor a runner decision to the existing audit chain, without moving it."""
+def attach(s, root, request, flow, before_step=None):
+    """Stop an unchanged automatic step and anchor its next decision to the audit chain."""
     request_id = _runner(request)
     if request_id is None or not flow.get('flow_id'):
         return flow
+    after = flow['continuation']
+    if (before_step and before_step['fingerprint'] == after['fingerprint']
+            and after['disposition'] == 'continue' and after['next_event'] == 'step'):
+        from orchestration_flow import move, response, task_projection
+        fid = flow['flow_id']
+        phase = flow['state']
+        reason = f'The {phase.lower()} step returned to the same saved checkpoint. Sutra paused before repeating it.'
+        move(s, fid, 'PAUSED', 'RUNNER_STALLED', workflow_stop={
+            'status': 'unchanged_checkpoint', 'error': reason, 'resume_phase': phase,
+            'checkpoint': flow['cursor'], 'runner_request_id': request_id})
+        flow = response(s, fid)
+        if chat := request.get('chat_key'):
+            from orchestration import node
+            flow.update(task_projection(s, node(s, fid)['workspace'], chat))
     descriptor = copy.deepcopy(flow['continuation'])
     descriptor['runner_request_id'] = request_id
     keys = ('flow_id', 'cursor', 'binding', 'fingerprint', 'disposition', 'next_event', 'kernel')

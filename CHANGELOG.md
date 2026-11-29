@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.61.4
+
+- Workspace reviews use the request and the admitted source map to choose implementation evidence. Broad reviews look for registered request handlers. Targeted reads can follow a mapped caller or dependency into another file.
+- Child reviewers and report writers give the requested subsystem priority within their existing source allowance. Each report section selects evidence for its own question. The report flags a selected implementation left uncited and discloses when citations concentrate in one file.
+
+## 0.61.3
+
+- Sutra Auto answers standalone greetings such as “Hello, good evening” immediately, including when resuming a greeting that timed out waiting for its provider.
+- The task runner checkpoints each partial source-mapping page. Chat shows how many files have been mapped and can continue across pages on larger projects.
+- A saved 0.61.2 workspace review stalled after its first mapping page can reuse that page after checking the original receipts, files and permissions.
+- Whole-workspace reviews can publish when the only remaining files exceed the per-file page limit. The report names omissions and distinguishes mapped files from excerpts used for synthesis.
+- Reuse source rankings while fitting a child prompt. Child calls can use the time available in their execution slice, and a repeatedly deferred call pauses with a saved checkpoint.
+- Use a child review’s last funded call to return cited findings and open questions. An approved reserve increase on an upgraded review remains verifiable against the original parent and its current child.
+- When an automatic step genuinely makes no progress, chat shows the saved stage and a Resume action.
+
 ## 0.61.2
 
 - Browser reviews explain how the first recommended fix serves the user's goal. When a follow-up changes the priority, the model weighs it against the previous recommendation using the saved browser observations.

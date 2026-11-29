@@ -119,9 +119,16 @@ def observe(storage):
 
 def install_fixture(workspace, storage):
     original_handle = flow.handle
+    original_stage = flow._handle
     original_bridge = bridge.handle
     original_pending = task_continuation._pending_call
     original_model_ready = task_continuation._model_ready
+
+    def run_stage(store, meta, ws, root, request, providers=None):
+        fid = request.get('flow_id')
+        if fid and request.get('event') == 'step' and controls(storage).get('stall_phase') == machine.state(store, fid):
+            return flow.response(store, fid)
+        return original_stage(store, meta, ws, root, request, providers)
 
     def pending(store, fid):
         # Controlled, read-only observation for the transport's unknown-outcome
@@ -208,6 +215,7 @@ def install_fixture(workspace, storage):
         return result
 
     flow.handle = with_models
+    flow._handle = run_stage
     bridge.handle = logged_handle
     monitoring.resource_state = hardware
     runtime_memory.recover = recover

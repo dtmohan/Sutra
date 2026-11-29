@@ -1,5 +1,7 @@
 """Bounded structural context from fresh source, never model-created authority."""
 import ast
+from collections import Counter
+from math import log2
 from pathlib import Path
 import posixpath
 import re
@@ -73,6 +75,7 @@ class EvidenceFocus:
         self.words = evidence_words(request)
         self.related = set().union(*(_RELATED.get(word, ()) for word in self.words))
         self.references = set(re.findall(r'\b[a-zA-Z_][\w]*(?:\.[a-zA-Z_][\w]*)+\b', request))
+        self.folded_references = {ref.casefold() for ref in self.references}
         self.modules = {ref.split('.')[-2].replace('_', '').lower() for ref in self.references}
 
     def strength(self, label):
@@ -86,6 +89,264 @@ class EvidenceFocus:
 
     def mentions_module(self, path):
         return Path(path).stem.replace('_', '').lower() in self.modules
+
+
+# Generic review and chat framing cannot establish that a source implements the user's subject.
+_REVIEW_FRAMING = frozenset("""
+    added any are app application base been but can could component detailed different does doing
+    end finding first for get had has hello help here how inspect just key like look main more
+    need offer overall part provide read really repository relationship see some something
+    strength such summarize system task team tell than thank their them there these they this
+    understand user very want was weakness were which who why will would you
+""".split())
+
+
+def _focus_terms(text):
+    # Fold productive adjective/noun endings (e.g. topology/topological).
+    return {re.sub(r'(?:ogy|ogical)$', 'og', word) for word in evidence_words(text)} - _REVIEW_FRAMING
+
+
+_HTTP_VERBS = {'get', 'post', 'put', 'delete', 'patch', 'head', 'options', 'route'}
+_SERVER_BINDING = re.compile(
+    r'\b([\w$]+)\s*(?::\s*(?:Express|Router|FastifyInstance|Application)\b|'
+    r'=\s*(?:new\s+)?(?:express(?:\.Router)?|fastify|Router|Hono|FastAPI|APIRouter|Flask)\s*\()')
+_ROUTE_ARGS = re.compile(r"""^\s*\(\s*(['"])/[^'"\n]*\1\s*,\s*(?:(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[\w$]+\s*=>)|[\w$.]+\s*[,\)])""")
+_EVENT_ARGS = re.compile(r"""^\s*\(\s*(['"])[^'"\n]+\1\s*,""")
+
+
+def registered_boundaries(sources, graph):
+    """Locate observed registrations, plus bounded static relationships of their handlers."""
+    calls = (graph or {}).get('calls', ())
+    sites = []
+    bindings = {}
+    for call in calls:
+        path, expression = call.get('path'), call.get('expression', '')
+        if path not in sources or not expression:
+            continue
+        receiver, _, verb = expression.rpartition('.')
+        if verb not in _HTTP_VERBS and verb not in ('addEventListener', 'requestAnimationFrame'):
+            continue
+        line = call.get('line', 0)
+        text = call.get('text', '')
+        if line < 1 or expression not in text:
+            continue
+        tail = text.split(expression, 1)[1]
+        if verb in _HTTP_VERBS:
+            if path not in bindings:
+                bindings[path] = set(_SERVER_BINDING.findall(sources[path]))
+            if receiver not in bindings[path]:
+                continue
+            decorator = (text.lstrip().startswith('@' + expression)
+                         and re.match(r"""^\(\s*(['"])/""", tail))
+            if not decorator and not _ROUTE_ARGS.match(tail):
+                continue
+            kind = 0
+        elif verb == 'addEventListener' and receiver and _EVENT_ARGS.match(tail):
+            kind = 1
+        elif verb == 'requestAnimationFrame' and re.match(r'^\s*\(\s*[\w$]+\s*\)', tail):
+            kind = 2
+        else:
+            continue
+        sites.append((call, kind))
+    if not sites:
+        return []
+    declared = {n['id']: n['path'] for n in graph.get('nodes', ()) if 'id' in n and n['path'] in sources}
+    callbacks = {(n['path'], n['line']): n['id'] for n in graph.get('nodes', ())
+                 if 'id' in n and '<anonymous' in n['name'] and n['path'] in sources}
+    effects = {}
+    activity = Counter(call.get('source') for call in calls)
+    for call in calls:
+        if call.get('target') in declared and call.get('path') in sources:
+            effects.setdefault(call['source'], set()).add(call['target'])
+    result = []
+    for call, kind in sites:
+        callback = callbacks.get((call['path'], call['line']))
+        callees = effects.get(callback, set())
+        downstream = {out for callee in callees for out in effects.get(callee, ())}
+        related = {declared[target] for target in callees | downstream} - {call['path']}
+        result.append((call, kind, related, len(callees), activity[callback]))
+    return result
+
+
+def select_boundary(sites, paths, focus_path, weights):
+    paths = set(paths)
+    # A resolved target can rank a site but never expand the eligible catalog.
+    candidates = [(call, kind, related & paths, callees, steps) for call, kind, related, callees, steps in sites
+                  if call['path'] in paths]
+    if not candidates:
+        return None
+    def priority(site):
+        # Among handlers that reach the same mapped work, the shorter
+        # callback leaves more of the read window for that work.
+        call, kind, related, callees, steps = site
+        return (kind, focus_path not in related, -max((weights.get(p, 0) for p in related), default=0),
+                not bool(callees), -len(related), steps, call['path'], call['line'], call.get('id', ''))
+    return min(candidates, key=priority)[0]
+
+
+class MappedFocus:
+    """Keep only query matches as each already-paid mapping page is visited."""
+
+    def __init__(self, request, *, track_boundaries=True):
+        self.boundaries = [] if track_boundaries else None
+        self.focus = EvidenceFocus(request)
+        self.terms = _focus_terms(request)
+        self.file_mentions = set(re.findall(r'(?<![\w/.-])(?:[\w-]+/)*[\w-]+(?:\.[\w-]+)+',
+                                            request.casefold()))
+        self.matches = {}
+        self.named = set()
+        self.imports = {}
+
+    def observe(self, sources, graph):
+        if self.boundaries is not None:
+            self.boundaries.extend(registered_boundaries(sources, graph))
+        symbols = {}
+        declarations = {}
+        self.imports.update((path, set()) for path in sources)
+        for edge in (graph or {}).get('module_dependencies', ()):
+            if edge['source'] in sources:
+                self.imports[edge['source']].add((edge.get('target'), edge['specifier']))
+        for node in (graph or {}).get('nodes', ()):
+            path, name = node['path'], node['name']
+            if path not in sources:
+                continue
+            if 'id' in node:
+                declarations[node['id']] = path
+            if name.startswith('<'):
+                continue
+            if explicit_symbol(self.focus, path, name):
+                self.named.add(path)
+            symbols.setdefault(path, set()).update(self.terms & _focus_terms(name))
+        # Python maps can establish a cross-module call even when they do
+        # not expose a compiler module-import list. Count each caller once.
+        for call in (graph or {}).get('calls', ()):
+            target = declarations.get(call.get('target'))
+            source = call.get('path')
+            if target and source in sources and target != source:
+                self.imports[source].add((target, ''))
+        for path, body in sources.items():
+            if {path.casefold(), Path(path).name.casefold()} & self.file_mentions:
+                self.named.add(path)
+            # Introductory comments describe a module. Import lists describe
+            # what it consumes, so do not credit those as its own responsibility.
+            lines = body[:2048].splitlines()[:24]
+            header = ' '.join(line for line in lines if line.lstrip().startswith(
+                ('#', '//', '/*', '*', '"""', "'''")))
+            intro = self.terms & _focus_terms(header)
+            label = _focus_terms(Path(path).stem)
+            directory = self.terms & _focus_terms(str(Path(path).parent))
+            # Allow a complete filename word to abbreviate a longer term,
+            # e.g. thermo.py for thermodynamics.
+            short = {term for term in self.terms if any(
+                len(part) >= 5 and term.startswith(part) for part in label)}
+            declared = symbols.get(path, set())
+            self.matches[path] = {term: (4 * (term in label) + (term in short) + 3 * (term in intro)
+                                         + 2 * (term in declared) + (term in directory))
+                                  for term in short | (label & self.terms) | directory | intro | declared}
+
+    def broad_review(self):
+        prompt = self.focus.request
+        return (not self.named and re.search(r'\b(review|overview|architecture|architectural|codebase)\b', prompt)
+                and not re.search(r'\b(only|solely|specifically)\b', prompt))
+
+    def auxiliary(self, path):
+        markers = {'test', 'fixture', 'example', 'benchmark', 'e2e', 'script', 'config'}
+        return bool(evidence_words(path) & (markers - self.focus.words)) or Path(path).name == 'tsconfig.json'
+
+    def weights(self, paths, incoming):
+        paths = set(paths)
+        frequency = Counter(term for path in paths for term in self.matches.get(path, ()))
+        weight = {term: 1 + log2((1 + len(paths)) / (1 + count)) for term, count in frequency.items()}
+        weights = {path: sum(value * weight[term] for term, value in sorted(self.matches[path].items()))
+                         * (1 + log2(1 + incoming[path]))
+                   for path in paths if self.matches.get(path)}
+        # Scaffolding can describe a feature it only exercises. Prefer actual
+        # implementation when present, while keeping an explicitly requested
+        # test/config or a sole matching test eligible.
+        primary = min((value for path, value in weights.items() if not self.auxiliary(path)), default=None)
+        if primary:
+            for path in weights:
+                if self.auxiliary(path):
+                    weights[path] = primary * weights[path] / (1 + weights[path])
+        bonus = 1 + max(weights.values(), default=0)
+        for path in self.named & paths:
+            weights[path] = weights.get(path, 0) + bonus
+        return weights
+
+    def incoming(self, paths):
+        """Independent production importers of each admitted candidate (ranking hints only)."""
+        counts = Counter()
+        paths = set(paths)
+        for source in paths:
+            if self.auxiliary(source):
+                continue
+            targets = set()
+            for target, specifier in self.imports.get(source, ()):
+                if target not in paths and specifier.startswith('.'):
+                    base = posixpath.normpath(posixpath.join(posixpath.dirname(source), specifier))
+                    target = next((base + ext for ext in ('', '.js', '.jsx', '.ts', '.tsx',
+                                   '/index.js', '/index.ts', '/index.tsx') if base + ext in paths), None)
+                if target in paths and target != source:
+                    targets.add(target)
+            counts.update(targets)
+        return counts
+
+
+def mapped_focus_weights(request, sources, graph):
+    """Positive lexical signals within these sources, without any additional reads."""
+    cacheable = (isinstance(graph, _PacketGraph) and sources is graph.focus_sources
+                 and sources == graph.focus_snapshot)
+    if cacheable and request in graph.focus_weights:
+        return dict(graph.focus_weights[request])
+    profile = MappedFocus(request, track_boundaries=False)
+    profile.observe(sources, graph)
+    result = profile.weights(sources, profile.incoming(sources))
+    if cacheable:
+        graph.focus_weights[request] = dict(result)
+    return result
+
+
+def mapped_source_order(paths, profile, request):
+    """Prefer named implementations and cover independent areas on the first page."""
+    fallback = ordered_sources(paths, None, request)
+    position = {path: i for i, path in enumerate(fallback)}
+    auxiliary = profile.auxiliary
+    incoming = profile.incoming(paths)
+    weights = profile.weights(paths, incoming)
+    def priority(path):
+        return (path not in profile.named, auxiliary(path), -weights.get(path, 0),
+                -incoming[path], position[path])
+    preferred = sorted(paths, key=priority)
+    selected = [path for path in preferred if path in profile.named]
+    if not profile.broad_review():
+        return preferred
+    # The first few complete files compete for the same page. Sample distinct
+    # implementation areas before accepting several neighbouring variants.
+    production = [path for path in preferred if not auxiliary(path)]
+    if not production:
+        return preferred
+    entry_names = {'app', 'main', '__main__', 'index', 'server', 'extension'}
+    entry = next((path for path in fallback if not auxiliary(path)
+                  and Path(path).stem.lower() in entry_names), None)
+    boundary = select_boundary(profile.boundaries or (), production, production[0], weights)
+    selected = [production[0]] if weights.get(production[0]) else []
+    if boundary:
+        selected.append(boundary['path'])
+    if entry:
+        selected.append(entry)
+    parent = posixpath.commonpath([posixpath.dirname(path) for path in production])
+    def area(path):
+        relative = posixpath.relpath(path, parent or '.')
+        return relative.split('/')[0] if '/' in relative else '.'
+    selected = list(dict.fromkeys(selected))
+    areas = {area(path) for path in selected}
+    for path in production:
+        if len(selected) >= 3:
+            break
+        if area(path) not in areas:
+            selected.append(path)
+            areas.add(area(path))
+    return list(dict.fromkeys([*selected, *preferred]))
 
 
 def retrieval_hints(notes, sources, *, graph=None):
@@ -135,25 +396,62 @@ ENTRY_SYMBOLS = frozenset({'request', 'dispatch', 'handle', 'invoke', 'run', 'ac
 
 
 def explicit_symbol(focus, path, name):
-    if focus.symbol(path, name)[0]:
-        return True
     leaf = name.rsplit('.', 1)[-1]
-    references = {reference.casefold() for reference in focus.references}
-    if (Path(path).stem + '.' + leaf).casefold() in references:
-        return True
-    escaped = re.escape(leaf.casefold())
+    if focus.references:
+        stem = Path(path).stem
+        if (name in focus.references or stem + '.' + name in focus.references
+                or (stem + '.' + leaf).casefold() in focus.folded_references):
+            return True
+    folded = leaf.casefold()
+    if folded not in focus.request:
+        return False
+    escaped = re.escape(folded)
     return bool(re.search(r'`' + escaped + r'`|\b' + escaped + r'\s*\(', focus.request)
                 or ('_' in leaf and re.search(r'(?<!\w)' + escaped + r'(?!\w)', focus.request)))
 
 
+class _PacketGraph(dict):
+    """Transient indexes over one already-verified graph during packet construction."""
+    def __init__(self, graph, sources=None):
+        super().__init__(graph)
+        self.focus_sources = sources
+        self.focus_snapshot = dict(sources or {})
+        self.focus_weights = {}
+        self.declarations = {}
+        for node in graph.get('nodes', []):
+            if node['name'] != '<module>':
+                self.declarations.setdefault(node['path'], []).append(node)
+        self.outgoing = {}
+        self.calls_by_path = {}
+        for call in graph.get('calls', []):
+            source = call['source']
+            self.outgoing[source] = self.outgoing.get(source, 0) + 1
+            self.calls_by_path.setdefault(call['path'], []).append(call)
+        self.rankings = {}
+
+
+def indexed_partition(data):
+    """Only share pure derived lookups within this partition's current operation."""
+    graph = data['graph']
+    return data if isinstance(graph, _PacketGraph) else dict(data, graph=_PacketGraph(graph, data.get('sources')))
+
+
 def ranked_declarations(graph, path, request, latest=''):
     """Rank source mechanisms without promoting names to execution evidence."""
-    choices = [node for node in (graph or {}).get('nodes', [])
-               if node['path'] == path and node['name'] != '<module>']
+    indexed = isinstance(graph, _PacketGraph)
+    key = (path, request, latest)
+    if indexed:
+        if key in graph.rankings:
+            return list(graph.rankings[key])
+        choices = graph.declarations.get(path, [])
+        calls = graph.outgoing
+    else:
+        choices = [node for node in (graph or {}).get('nodes', [])
+                   if node['path'] == path and node['name'] != '<module>']
+        calls = {}
+        for call in (graph or {}).get('calls', []):
+            calls[call['source']] = calls.get(call['source'], 0) + 1
     focus, hints = EvidenceFocus(request), EvidenceFocus(latest)
-    calls = {}
-    for call in (graph or {}).get('calls', []):
-        calls[call['source']] = calls.get(call['source'], 0) + 1
     def entry(node):
         return node['name'].rsplit('.', 1)[-1].lstrip('_').lower() in ENTRY_SYMBOLS
     def anonymous(node):
@@ -165,7 +463,10 @@ def ranked_declarations(graph, path, request, latest=''):
         return (not explicit_symbol(hints, path, node['name']), not explicit_symbol(focus, path, node['name']),
                 not bool(count), not entry(node), -count, -focus.strength(node['name']),
                 node['line'], node.get('column', 0), node['name'])
-    return sorted(choices, key=score)
+    result = sorted(choices, key=score)
+    if indexed:
+        graph.rankings[key] = tuple(result)
+    return result
 
 
 def ordered_sources(sources, graph, request, *, version=1, latest=''):
@@ -196,7 +497,10 @@ def ordered_sources(sources, graph, request, *, version=1, latest=''):
         def current_score(name):
             nodes = ranked_declarations(graph, name, request, latest)
             top = nodes[0] if nodes else None
-            outgoing = sum(call['source'] == top.get('id') for call in (graph or {}).get('calls', [])) if top else 0
+            outgoing = 0
+            if top:
+                outgoing = (graph.outgoing.get(top.get('id'), 0) if isinstance(graph, _PacketGraph) else
+                            sum(call['source'] == top.get('id') for call in (graph or {}).get('calls', [])))
             label = top['name'].rsplit('.', 1)[-1].lstrip('_').lower() if top else ''
             return (name not in preferred, not bool(top and explicit_symbol(hints, name, top['name'])),
                     not bool(top and explicit_symbol(focus, name, top['name'])),
@@ -309,7 +613,8 @@ def overview(data, limit, request='Architecture overview', *, version=1, latest=
     for p in ordered:
         declarations = ([n['name'] for n in ranked_declarations(graph, p, request, latest)] if version >= 3 else
                         [n['name'] for n in graph['nodes'] if n['path'] == p and n['name'] != '<module>'])
-        calls = [c for c in graph['calls'] if c['path'] == p]
+        calls = (graph.calls_by_path.get(p, ()) if isinstance(graph, _PacketGraph) else
+                 [c for c in graph['calls'] if c['path'] == p])
         imports = [d['specifier'] for d in graph.get('module_dependencies', []) if d['source'] == p]
         if p.endswith('.py'):
             for n in ast.walk(ast.parse(sources[p])):
@@ -452,7 +757,7 @@ def inclusive_evidence_lines(packet):
     return True
 
 
-def evidence(p, data):
+def evidence(p, data, *, selected_spans=None):
     inclusive_ends = inclusive_evidence_lines(p)
     p['review_capabilities'] = dict(CAPABILITIES)
     version = p.get('child_evidence_version', p.get('parent_context_version', 1))
@@ -461,7 +766,9 @@ def evidence(p, data):
     p['workspace_map'] = overview(data, p['map_bytes'], query(p), version=version, latest=latest)
     if version >= 3:
         spans = {}
-        if 'child_evidence_version' in p:
+        if selected_spans is not None:
+            spans = selected_spans
+        elif 'child_evidence_version' in p:
             from subagent_runtime import slice_excerpts
             slice_excerpts(p, data, source_spans=spans)
         else:

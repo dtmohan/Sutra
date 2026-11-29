@@ -1,0 +1,3 @@
+{
+  "pattern": "(?:(?:(?:hello|hi|hey)(?:[ \\t]+(?:there|sutra|karma))?(?:[ \\t]*[,!.][ \\t]*|[ \\t]+))?good[ \\t]+(morning|afternoon|evening)|(?:hello|hi|hey)(?:[ \\t]+(?:there|sutra|karma))?)[.!?]*"
+}

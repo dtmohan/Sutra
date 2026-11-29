@@ -68,7 +68,7 @@ class ChildFrontierRecoveryTests(unittest.TestCase):
             self.s.close(); self.s = InvocationLedger(self.root / 'state.sqlite'); self.tier = 'high'
             out = self.step(out)
             self.assertEqual(machine.slice_cursor(self.s, first)['ordinal'], 3)
-            self.assertEqual(seen[-1]['child_evidence_version'], 5)
+            self.assertEqual(seen[-1]['child_evidence_version'], child.CHILD_EVIDENCE_VERSION)
             self.assertFalse(seen[-1].get('child_source_handoff'))
             self.assertEqual(seen[-1]['child_slice'], cursor)
             out = self.step(out)

@@ -40,6 +40,103 @@ class ContinuationReceiptTests(unittest.TestCase):
     def decision_count(self):
         return self.s.db.execute("SELECT COUNT(*) FROM page_audit WHERE event='RUNNER_CONTINUATION_DECISION'").fetchone()[0]
 
+    def start_paged_review(self):
+        from vscode_bridge import handle
+        for path in self.ws.glob('*.py'):
+            path.write_text(path.read_text() + '#' + 'a' * 700 + '\n')
+        handle(self.root, self.ws, {'op': 'auto_new', 'goal': self.prompt, 'roots': ['.'],
+                                    'review_page_kib': 1})
+        self.meta = json.loads((self.root / 'workspace.json').read_text())
+        sid = self.meta['active']
+        out = self.step(event='start_review', binding=flow.identity(self.s, sid))
+        return self.permit(self.until('MAPPING', out))
+
+    def test_runner_maps_pages_once_across_reload_and_model_switch_and_finishes_review(self):
+        import repository_tools as repo
+        out = self.start_paged_review()
+        sid = self.meta['active']
+        contract = self.s.pinned(sid)
+        fid = out['flow_id']
+        files = []
+        for page_no in range(1, 5):
+            request = self.request(out)
+            out = self.run_request(request)
+            self.assertNotEqual(request['cursor'], out['cursor'])
+            self.assertEqual(out['mapping']['auto']['mapped_files'], page_no)
+            page = out['mapping']['auto']['last_page']
+            files.extend(page['files'])
+            if page_no < 4:
+                self.assertEqual(out['state'], 'MAPPING')
+                event = machine.events(self.s, fid)[-1]
+                self.assertEqual(event['kind'], 'SOURCE_PAGE_MAPPED')
+                self.assertEqual(event['data']['mapping_checkpoint']['receipt'], page['receipt'])
+                self.assertEqual(repo.record_by_id(self.s, sid, page['receipt'])['operation']['kind'], 'static_map')
+            if page_no == 1:
+                used = review_budget.usage(self.s, sid)['used']
+                self.s.close()
+                self.s = InvocationLedger(self.root / 'state.sqlite')
+                self.tier = 'high'
+                with self.assertRaises(InvalidUpdate):
+                    self.run_request(request)
+                self.assertEqual(used, review_budget.usage(self.s, sid)['used'])
+        self.assertEqual(sorted(files), sorted(p.name for p in self.ws.glob('*.py')))
+        self.assertEqual(out['state'], 'BRANCHING')
+        for _ in range(35):
+            if out['state'] == 'DONE':
+                break
+            out = self.run_request(self.request(out))
+        self.assertEqual(out['state'], 'DONE')
+        self.assertTrue(out['data']['result']['admission']['admitted'])
+        self.assertEqual(out['flow_id'], fid)
+        self.assertEqual(out['binding']['session'], sid)
+        self.assertEqual(self.s.pinned(sid), contract)
+
+    def test_rejected_file_checkpoints_the_parser_receipt_and_continues_with_other_files(self):
+        out = self.start_paged_review()
+        with patch('static_runtime.build', side_effect=InvalidUpdate('Unsupported parser construct')):
+            out = self.run_request(self.request(out))
+        event = machine.events(self.s, out['flow_id'])[-1]
+        self.assertEqual(event['kind'], 'SOURCE_PAGE_REJECTED')
+        rejected = event['data']['mapping_checkpoint']
+        audit = self.s.db.execute('SELECT event,payload_json FROM page_audit WHERE event_hash=?',
+                                  (rejected['receipt'],)).fetchone()
+        self.assertEqual(audit[0], 'AUTO_PAGE_SPLIT')
+        self.assertIn(rejected['path'], json.loads(audit[1])['files'])
+        out = self.run_request(self.request(out))
+        self.assertEqual(out['state'], 'MAPPING')
+        self.assertEqual(out['mapping']['auto']['mapped_files'], 1)
+        self.assertNotIn(rejected['path'], out['mapping']['auto']['last_page']['files'])
+
+    def test_oversized_workspace_artifact_yields_a_report_with_measured_partial_coverage(self):
+        artifact = self.ws / 'generated' / 'report.html'
+        artifact.parent.mkdir()
+        artifact.write_text('<html>' + ' ' * 2000 + '</html>')
+        out = self.start_paged_review()
+        session = out['binding']['session']
+        for _ in range(40):
+            if out['state'] == 'DONE':
+                break
+            out = self.run_request(self.request(out))
+        self.assertEqual(out['state'], 'DONE')
+        self.assertTrue(out['data']['result']['admission']['admitted'])
+        self.assertEqual(out['mapping_exclusions'], {'mapped_files':4,'source_files':5,'count':1,
+            'reason':'file_exceeds_page_cap','files':[{'path':'generated/report.html',
+                                                       'bytes':artifact.stat().st_size,'limit_bytes':1024}]})
+        self.assertEqual(self.s.snapshot(session)['constraints']['review_page_kib'], 1)
+
+    def test_oversized_file_named_in_the_request_remains_an_evidence_gap(self):
+        self.prompt += ' Explain the contents of report.html in particular.'
+        (self.ws / 'report.html').write_text('<html>' + ' ' * 2000 + '</html>')
+        out = self.start_paged_review()
+        for _ in range(6):
+            if out['state'] == 'PAUSED':
+                break
+            out = self.run_request(self.request(out))
+        self.assertEqual(out['state'], 'PAUSED')
+        self.assertEqual(out['stop']['status'], 'needs_attention')
+        self.assertEqual(out['stop']['failures'][0]['path'], 'report.html')
+        self.assertNotIn('mapping_exclusions', out)
+
     def test_initial_explicit_request_records_kernel_decision_without_extra_flow_transition(self):
         out = self.until('CHILDREN')
         before = len(machine.events(self.s, out['flow_id']))

@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import shutil
 import unittest
 from unittest.mock import patch
 
@@ -240,6 +241,14 @@ class ClosingCallRecoveryTests(unittest.TestCase):
         self.assertEqual(machine.spent(self.s, branch)['calls'], 4)
         self.assertAlmostEqual(machine.effective_limits(self.s, machine.node(self.s, branch))['calls'], 5 + 1 / 3)
 
+        # Both profiles resume the exact same four accepted receipts and two
+        # grants, including their original branch ID and predecessor hashes.
+        replay_root = self.base / 'current-profile'
+        replay_meta = copy.deepcopy(self.meta)
+        self.s.close()
+        shutil.copytree(self.root, replay_root)
+        self.s = InvocationLedger(self.root / 'state.sqlite')
+
         seen = []
 
         def finish(worker, cid, system, packet, schema):
@@ -256,7 +265,10 @@ class ClosingCallRecoveryTests(unittest.TestCase):
 
         with patch.dict(os.environ, {workspace_allocation.ENVIRONMENT_KEY: '{}'}), \
                 patch.object(fixture.Child, 'call', finish):
-            delivered = self.step(out)
+            # v4 delivered the requested declaration on its last whole call.
+            # Recover that already-exhausted branch using the current runtime.
+            with patch.object(child_runtime, 'CHILD_EVIDENCE_VERSION', 4):
+                delivered = self.step(out)
             self.assertEqual(delivered['state'], 'CHILDREN')
             self.assertFalse(seen[-1].get('child_source_handoff'))
             self.assertEqual(machine.spent(self.s, branch)['calls'], 5)
@@ -299,6 +311,42 @@ class ClosingCallRecoveryTests(unittest.TestCase):
         joined = self.until('SYNTHESIS', finished)
         self.assertEqual(joined['state'], 'SYNTHESIS')
         self.assertTrue(any(event['kind'] == 'JOIN' for event in machine.events(self.s, execution)))
+        self.assertTrue(self.s.verify_invocations(sid))
+
+        self.s.close()
+        self.root, self.meta = replay_root, replay_meta
+        self.s = InvocationLedger(self.root / 'state.sqlite')
+        self.tier = 'high'
+        seen.clear()
+        before = review_budget.usage(self.s, sid)
+        contract = self.s.pinned(sid)
+        with patch.dict(os.environ, {workspace_allocation.ENVIRONMENT_KEY: '{}'}), \
+                patch.object(fixture.Child, 'call', finish):
+            early = self.step(out)
+        self.assertTrue(early['child']['result']['admission']['admitted'])
+        self.assertEqual(machine.state(self.s, branch), 'DONE')
+        self.assertEqual(len(seen), 1)
+        handoff = early['child']['partial_handoff']
+        self.assertEqual(handoff['basis'], 'last_funded_child_call')
+        self.assertEqual(handoff['observation']['calls_used'], 4)
+        self.assertFalse(handoff['semantic_completion_verified'])
+        self.assertEqual(machine.spent(self.s, branch)['calls'], 5)
+        self.assertEqual(machine.node(self.s, branch)['permissions'], permissions)
+        self.assertEqual(self.s.pinned(sid), contract)
+        self.assertEqual(self.s.db.execute('SELECT record_json FROM allocation_amendments ORDER BY rowid').fetchall(), prior_grants)
+        after = review_budget.usage(self.s, sid)
+        self.assertEqual(after['limits'], before['limits'])
+        self.assertEqual(after['used']['calls'], before['used']['calls'] + 1)
+        for dimension in ('operations', 'source_bytes'):
+            self.assertEqual(after['used'][dimension], before['used'][dimension])
+        self.until('SYNTHESIS', early)
+        join = next(event for event in reversed(machine.events(self.s, execution)) if event['kind'] == 'JOIN')
+        notes = child_runtime.joined_results(self.s, sid, execution, join['data']['invocations'], self.prompt, note_version=3)
+        partial = next(note for note in notes if note['branch_id'] == branch)
+        self.assertEqual(partial['model'], fixture.MODELS['high'])
+        self.assertIn(remaining, partial['remaining_unverified'])
+        self.assertTrue(partial['citations'])
+        self.assertEqual(partial['evidence_coverage']['review_scope'], 'bounded_partial_handoff')
         self.assertTrue(self.s.verify_invocations(sid))
 
 

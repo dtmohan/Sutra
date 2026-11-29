@@ -62,15 +62,28 @@ class ProviderWaitRecoveryTests(unittest.TestCase):
     def test_charged_timeout_reloads_and_resumes_same_parent_on_another_model(self):
         self.assert_saved_timeout_recovery()
 
+    def test_host_only_accepts_standalone_salutations_for_the_shortcut(self):
+        args = {'local_greeting':True,'tier':'auto'}
+        for prompt, reply in [('hello','Hello!'), ('Hello, good evening','Good evening!'),
+                              ('HI THERE! Good morning.','Good morning!'), ('Good afternoon!','Good afternoon!')]:
+            with self.subTest(prompt=prompt):
+                self.assertEqual(flow.standalone_greeting(args,prompt),reply)
+        for prompt in ('Hello, good evening. Review the app code base.',
+                       'Good evening, can you look at my saved request?',
+                       'HelloGood evening','"Hello, good evening"','Good evenings'):
+            with self.subTest(prompt=prompt), self.assertRaisesRegex(InvalidUpdate,'standalone Sutra Auto greeting'):
+                flow.standalone_greeting(args,prompt)
+
     def test_standalone_auto_greeting_preserves_parent_and_focused_review(self):
         self.ws = self.ws.resolve()
         self.fail_provider = False
         self.fact = 'Remember that Cedar uses ticket CED724.'
         chat_key = 'a' * 64
         with patch.object(self, 'provider', side_effect=AssertionError('Greeting needs no model')):
-            cold = self.step(prompt='hello there', armed=False, chat_key=chat_key, tier='auto',
+            cold = self.step(prompt='Hello, good evening', armed=False, chat_key=chat_key, tier='auto',
                              models=None, local_greeting=True)
         self.assertEqual(cold['state'], 'DONE')
+        self.assertEqual(cold['local_greeting']['answer'],'Good evening! How can I help?')
         self.assertIsNone(cold['local_greeting']['parent'])
         self.assertEqual(self.s.db.execute('SELECT COUNT(*) FROM invocations').fetchone()[0], 0)
         first = self.step(prompt=self.fact, armed=False, chat_key=chat_key)
@@ -118,7 +131,7 @@ class ProviderWaitRecoveryTests(unittest.TestCase):
         parent = first['conversation_id']
         self.fail_provider = True
         self.phase = 'response_headers'
-        paused = self.step(prompt='hello there', parent=parent, armed=False, chat_key=chat_key)
+        paused = self.step(prompt='Hello, good evening', parent=parent, armed=False, chat_key=chat_key)
         self.assertEqual(paused['stop']['status'], 'provider_wait')
         failed = paused['stop']['failed_invocation_id']
         charged = review_budget.usage(self.s, session)
@@ -141,6 +154,7 @@ class ProviderWaitRecoveryTests(unittest.TestCase):
         self.assertEqual(done['state'], 'DONE')
         self.assertEqual(done['local_greeting']['parent'], parent)
         self.assertTrue(done['local_greeting']['resumed'])
+        self.assertEqual(done['local_greeting']['answer'],'Good evening! How can I help?')
         self.assertEqual(done['continuation']['next_event'], None)
         self.assertEqual([call['invocation_id'] for call in summarized['runner_usage']['calls']], [failed])
         self.assertIsNone(done['task_stack']['focused'])

@@ -205,3 +205,77 @@ class TargetedDiscoveryTests(unittest.TestCase):
             ('purpose', 'README.md', 1), ('entry', 'index.html', 142),
             ('implementation', 'index.html', 70), ('validation', 'VALIDATION.md', 1),
             ('event_path', 'index.html', 110)])
+
+    def test_registered_request_boundary_uses_actual_calls_and_handler_links(self):
+        import review_context as context
+        sources = {
+            'ui/app.ts': 'const cache = new Map();\ncache.get("/lookup", namedHandler);\nfetch("/lookup");',
+            'api/client.ts': 'import axios from "axios";\naxios.post("/query", payload);',
+            'api/router.ts': 'function mount(receiver: Express) {\n'
+                             'receiver.post("/first", (req, res) => { audit(); });\n'
+                             'receiver.get("/b", (req, res) => { evaluate(); });\n}',
+            'core/unit.ts': '// Spectroscopy rules.\nexport function evaluate() { return 1; }',
+            'outside.ts': 'const api = express();\napi.get("/private", handle);',
+        }
+        paths = set(sources) - {'outside.ts'}
+        calls, nodes = [], []
+        def site(path, line, name, source='root', target=None):
+            calls.append({'id': str(len(calls)), 'path': path, 'line': line, 'expression': name,
+                          'source': source, 'target': target, 'text': sources[path].splitlines()[line - 1]})
+        for path in sources:
+            nodes.append({'path': path, 'id': path, 'name': '<module>', 'line': 1})
+        for line in (2, 3):
+            nodes.append({'path': 'api/router.ts', 'id': str(line),
+                          'name': '<anonymous@' + str(line) + '>', 'line': line})
+        nodes.append({'path': 'core/unit.ts', 'id': 'eval', 'name': 'evaluate', 'line': 2})
+        site('ui/app.ts', 2, 'cache.get')
+        site('ui/app.ts', 3, 'fetch')
+        site('api/client.ts', 2, 'axios.post')
+        site('outside.ts', 2, 'api.get')
+        site('api/router.ts', 2, 'receiver.post')
+        site('api/router.ts', 3, 'receiver.get')
+        site('api/router.ts', 3, 'evaluate', '3', 'eval')
+        graph = {'nodes': nodes, 'calls': calls}
+        prompt = 'Review this spectroscopy application'
+        profile = context.MappedFocus(prompt)
+        profile.observe(sources, graph)
+        self.assertEqual(context.mapped_source_order(paths, profile, prompt)[:2], ['core/unit.ts', 'api/router.ts'])
+        observed = context.registered_boundaries({p: sources[p] for p in paths}, graph)
+        self.assertEqual([(row[0]['path'], row[0]['line']) for row in observed],
+                         [('api/router.ts', 2), ('api/router.ts', 3)])
+        targets = select({'sources': sources, 'graph': graph}, paths, prompt)
+        # One read can cover both the entry and its call into the requested
+        # domain. Their discovery target must address the registered handler.
+        self.assertIn(('entry', 'api/router.ts', 3), [(r['role'], r['path'], r['line']) for r in targets])
+        self.assertLessEqual(len(targets), 5)
+        self.assertNotIn('outside.ts', [t['path'] for t in targets])
+        focused = context.MappedFocus('Review only ui/app.ts')
+        focused.observe(sources, graph)
+        self.assertEqual(context.mapped_source_order(paths, focused, 'Review only ui/app.ts')[0], 'ui/app.ts')
+
+    def test_named_subsystem_and_its_caller_beat_an_unrelated_boot_hook(self):
+        paths = ['ui/main.ts', 'service/jobs.ts', 'lib/ledger.py', 'private/ledger.py']
+        nodes = [
+            {'id': 'root', 'name': '<module>', 'path': paths[0], 'line': 1},
+            {'id': 'dispatch', 'name': 'process', 'path': paths[1], 'line': 30},
+            {'id': 'settle', 'name': 'ledger.settle', 'path': paths[2], 'line': 91},
+            {'id': 'hidden', 'name': 'ledger.settle', 'path': paths[3], 'line': 16},
+        ]
+        calls = [
+            {'id': 'boot', 'source': 'root', 'target': None, 'line': 27,
+             'path': paths[0], 'expression': 'listen', 'text': 'listen()'},
+            {'id': 'effect', 'source': 'dispatch', 'target': 'settle', 'line': 47,
+             'path': paths[1], 'expression': 'ledger.settle', 'text': 'ledger.settle(job)'},
+            {'id': 'ungranted', 'source': 'hidden', 'target': 'settle', 'line': 17,
+             'path': paths[3], 'expression': 'ledger.settle', 'text': 'ledger.settle(job)'},
+        ]
+        data = {'sources': dict.fromkeys(paths, ''), 'graph': {'nodes': nodes, 'calls': calls}}
+        prompt = 'Review how ledger.settle processes a job'
+        targets = select(data, paths[:3], prompt)
+        by_role = {r['role']: (r['path'], r['line']) for r in targets}
+        self.assertEqual(by_role['requested_implementation'], (paths[2], 91))
+        self.assertEqual(by_role['dependency'], (paths[1], 47))
+        self.assertNotIn(paths[3], [row['path'] for row in targets])
+        self.assertLessEqual(len(targets), 5)
+        self.assertNotIn('requested_implementation', {
+            row['role'] for row in select(data, paths[:3], prompt, version=2)})

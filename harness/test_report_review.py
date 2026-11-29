@@ -39,6 +39,25 @@ class ReportReviewTests(unittest.TestCase):
         self.assertFalse(out['report_review']['semantic_correctness_verified'])
         self.assertTrue(self.s.verify_invocations(self.sid))
 
+    def test_single_file_citation_scope_is_visible_on_a_published_parent_report(self):
+        writer, reviewer = Fake(), Fake('reviewer')
+
+        def select_first_file(result, packet):
+            path = next(iter(writer.payloads[0]['excerpts']))
+            for key, judgment in result['claims'].items():
+                ids = [eid for eid, span in packet['source_evidence'].items()
+                       if span['path'] == path and path in packet['claims'][key]['paths']]
+                judgment.update(evidence_ids=ids[:1], verdict='supported' if ids else 'insufficient_evidence')
+
+        reviewer.review_fault = select_first_file
+        out = self.review(writer, reviewer)
+        self.assertTrue(out['result']['admission']['admitted'], out)
+        self.assertEqual(set(writer.payloads[0]['excerpts']), {'entry.py', 'leaf.py'})
+        published = out['result']['accepted_output']['claim_evidence']
+        self.assertEqual(len({row['path'] for row in published}), 1)
+        self.assertIn('The report cites only', out['report_markdown'])
+        self.assertIn('2 files', out['report_markdown'])
+
     def test_unsupported_flow_is_absent_after_publish_reload_and_model_switch(self):
         claim='Invented recursive calls guarantee infinite parallel speed.'
         writer=Fake(fault=lambda r,p:r['report']['flow'][0].update(description=claim))

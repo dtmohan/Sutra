@@ -22,7 +22,32 @@ def _document(catalog, stems, entry, focus):
     return None
 
 
-def select(data, catalog, request):
+def _connected_address(graph, nodes, priority, path, symbol, weights):
+    """Locate the other side of a mapped call or local import inside the snapshot."""
+    choices = []
+    def offer(other, line, kind):
+        if other in priority and other != path:
+            choices.append((kind, -weights.get(other, 0), priority[other], line, other))
+
+    for call in graph['calls']:
+        target = nodes.get(call.get('target'))
+        if not target or call['path'] not in priority:
+            continue
+        if target['path'] == path:
+            offer(call['path'], call['line'], 0 if target['id'] == symbol else 1)
+        elif call['path'] == path:
+            offer(target['path'], target['line'], 0 if call['source'] == symbol else 1)
+    for edge in graph.get('module_dependencies', ()):
+        if edge.get('target') == path:
+            offer(edge['source'], edge['line'], 2)
+        elif edge['source'] == path:
+            offer(edge.get('target'), 1, 3)
+    if choices:
+        _, _, _, line, other = min(choices)
+        return other, line
+
+
+def select(data, catalog, request, *, version=4):
     """Map task focus and graph references to read addresses, never source claims."""
     graph = data['graph']
     catalog = set(catalog)
@@ -47,7 +72,24 @@ def select(data, catalog, request):
     entry = min(entry_calls, default=None, key=lambda call: (
         not focus.mentions_module(call['path']), registration_priority(call),
         priority[call['path']], call['line'], call['id']))
+    boundary = None
+    weights = {}
+    if version >= 4 and len(paths) > 1:
+        from review_context import MappedFocus, select_boundary
+        profile = MappedFocus(request)
+        profile.observe(sources, graph)
+        weights = profile.weights(sources, profile.incoming(sources))
+        if profile.broad_review():
+            production = [path for path in paths if not profile.auxiliary(path)]
+            subject = max(weights, key=lambda p: (weights[p], -priority[p])) if weights else None
+            boundary = select_boundary(profile.boundaries, production, subject, weights)
+            if boundary:
+                entry = boundary
+    elif version == 3 and len(paths) > 1:
+        from review_context import mapped_focus_weights
+        weights = mapped_focus_weights(request, sources, graph)
     entry_path = entry['path'] if entry else paths[0]
+    entry_line = boundary['line'] if boundary else max(1, entry['line'] - 8) if entry else 1
     targets = []
 
     def add(role, path, line, lines):
@@ -57,7 +99,28 @@ def select(data, catalog, request):
 
     purpose = _document(catalog, PURPOSE, entry_path, focus)
     add('purpose', purpose, 1, 256)
-    add('entry', entry_path, max(1, entry['line'] - 8) if entry else 1, 32)
+    if version >= 3 and len(paths) > 1:
+        if weights:
+            path = min(weights, key=lambda name: (-weights[name], priority[name]))
+            declarations = ranked_declarations(graph, path, request)
+            anchor = max(declarations, key=lambda n: (
+                explicit_symbol(focus, path, n['name']), focus.strength(n['name'])), default=None)
+            add('requested_implementation', path, anchor['line'] if anchor else 1, 64)
+            other = _connected_address(graph, nodes, priority, path,
+                                       anchor['id'] if anchor else None, weights)
+            if boundary:
+                add('entry', entry_path, entry_line, 32)
+            if other:
+                add('dependency', *other, 64)
+            if not boundary:
+                add('entry', entry_path, entry_line, 32)
+            if not other and len(paths) > 1:
+                alternatives = [p for p in paths if not any(row['path'] == p for row in targets)]
+                if alternatives:
+                    add('alternate_source', max(alternatives, key=lambda p: weights.get(p, 0)), 1, 64)
+            add('validation', _document(catalog, VALIDATION, entry_path, focus), 1, 256)
+            return targets
+    add('entry', entry_path, entry_line, 32)
     declarations = ranked_declarations(graph, entry_path, request)
     callee = nodes.get(entry.get('target')) if entry else None
     if entry and expression(entry) == 'requestanimationframe':

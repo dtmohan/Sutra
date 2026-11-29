@@ -18,6 +18,17 @@ class ReportTests(unittest.TestCase):
                   'strengths': [{'observation': 'No external import in run.', 'implication': 'Small dependency surface.', 'paths': ['leaf.py']}],
                   'risks': [], 'next_steps': ['Exercise failure paths with an injected exception.']}
 
+    def test_partial_citations_distinguish_planned_and_published_evidence(self):
+        scoped = 'server/core.ts'
+        paths = [scoped, 'client/App.tsx', 'README.md']
+        note = report.citation_scope(['client/App.tsx'] * 8, paths, focus_paths=[scoped])
+        self.assertIn('cites only', note)
+        self.assertIn('3 files', note)
+        self.assertIn(scoped, note)
+        self.assertIn('no citation', note)
+        self.assertEqual(report.citation_scope(paths, paths, focus_paths=[scoped]), '')
+        self.assertEqual(report.citation_scope([scoped], [scoped], focus_paths=[scoped]), '')
+
     def test_structure_formats_even_when_model_strings_have_no_newlines(self):
         validate_shape(self.r, report.schema())
         proposal = {'report': self.r}
@@ -65,6 +76,22 @@ class ReportTests(unittest.TestCase):
         self.assertIn('Full claim and evidence-ID mappings are in conversation details', rendered)
         self.assertNotIn('| Claim | Evidence ID |', rendered)
         self.assertEqual(proposal, before)
+
+    def test_parent_spends_a_tight_excerpt_allowance_on_the_requested_mechanism(self):
+        sources = {'main.py': 'def main():\n' + '    update_display()\n' * 7,
+                   'core/basis.py': '# Computes recoil dynamics.\ndef solve(x):\n' + '    x = advance(x)\n' * 7}
+        data = {'sources': sources, 'graph': static_analysis.analyze(sources)}
+        packet = {'request': 'Review the recoil dynamics.', 'contract': {'goal': 'Review architecture'},
+                  'parent_context_version': 3, 'excerpt_bytes': 95}
+        legacy = chat.packet_excerpts(packet, data)
+        self.assertIn('update_display()', legacy['main.py'])
+        self.assertNotIn('advance(x)', legacy.get('core/basis.py', ''))
+        spans = {}
+        excerpt = chat.packet_excerpts(dict(packet, parent_evidence_focus_version=1), data, source_spans=spans)
+        self.assertIn('advance(x)', excerpt['core/basis.py'])
+        self.assertIn(excerpt['core/basis.py'], sources['core/basis.py'])
+        self.assertEqual(spans['core/basis.py']['start_line'], 2)
+        self.assertLessEqual(sum(len(text.encode()) for text in excerpt.values()), packet['excerpt_bytes'])
 
     def test_excerpt_reads_body_beyond_long_import_preamble_and_tracks_budget(self):
         src = '\n'.join('import os # '+str(i) for i in range(250)) + '\ndef dispatch():\n    return 42\n'

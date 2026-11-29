@@ -107,6 +107,178 @@ class ReviewUpgradeTests(unittest.TestCase):
         self.assertEqual(review_budget.usage(self.s, sid), before_usage)
 
 
+class MappingProgressUpgradeTests(unittest.TestCase):
+    setUp = fixture.OrchestrationTests.setUp
+    tearDown = fixture.OrchestrationTests.tearDown
+    provider = fixture.OrchestrationTests.provider
+
+    def step(self, previous=None, **options):
+        options.setdefault('chat_key', 'c' * 64)
+        return fixture.OrchestrationTests.step(self, previous, **options)
+
+    def stranded(self, *, run_page=True, runner=True):
+        import auto_review
+        import task_continuation
+        self.ws = self.ws.resolve()
+        self.meta['workspace'] = str(self.ws)
+        with patch('governance.policy_hash', return_value=upgrade.MAPPING_PREDECESSOR):
+            self.s.close()
+            self.s = InvocationLedger(self.root / 'state.sqlite')
+            current = fixture.OrchestrationTests.until(self, 'MAPPING')
+            self.fid = current['flow_id']
+            self.meta = flow.flow_metadata(self.root, self.ws, self.fid)
+            self.sid = current['binding']['session']
+            self.owner = current['execution_id']
+            if runner:
+                request = {'event': 'step', 'task_runner': {
+                    'version': 1, 'request_id': 'a' * 32, 'request_digest': 'b' * 64}}
+                task_continuation.attach(self.s, self.root, request, current)
+            if run_page:
+                with machine.scope(self.owner):
+                    result = auto_review.step(self.s, self.meta, self.ws, self.root,
+                                              {'explain': False}, provider=self.provider('mapping'))
+                self.assertEqual(result['auto']['mapped_files'], 4)
+                flow.save(self.root, self.meta)
+            self.s.close()
+        self.s = InvocationLedger(self.root / 'state.sqlite')
+        return flow.response(self.s, self.fid)
+
+    @patch('review_upgrade.release_pair', return_value=True)
+    def test_same_flow_after_reload_through_fork_join_and_report(self, _):
+        import repository_tools
+        notice = self.stranded()
+        self.assertEqual(notice['recovery']['kind'], 'compatible_review_upgrade')
+        before = review_budget.usage(self.s, self.sid)
+        old_rows = repository_tools.records(self.s, self.sid)
+        old_root = machine.node(self.s, self.owner)
+        with self.assertRaisesRegex(InvalidUpdate, 'requires confirmation'):
+            self.step(notice, event='restart_review')
+        admitted = self.step(notice, event='restart_review', confirmed=True)
+        self.assertEqual((admitted['flow_id'], admitted['execution_id'], admitted['state']),
+                         (self.fid, self.owner, 'MAPPING'))
+        self.assertIsNone(admitted['recovery'])
+        self.assertEqual(before, review_budget.usage(self.s, self.sid))
+        self.assertEqual(old_root, machine.node(self.s, self.owner))
+        self.s.close()
+        self.s = InvocationLedger(self.root / 'state.sqlite')
+        stamp = upgrade.recorded(self.s, self.fid)
+        self.assertEqual(set(stamp['mapping_operations'].values()), {r['id'] for r in old_rows})
+        with upgrade.use(self.s, stamp):
+            old_op = old_rows[-1]['operation']
+            self.assertTrue(upgrade.repository_policy(self.s, self.sid, old_op))
+            self.assertFalse(upgrade.repository_policy(self.s, self.sid, dict(old_op, id='another')))
+            self.assertFalse(upgrade.result_policy(self.s, self.sid, {'logic_hash': upgrade.MAPPING_PREDECESSOR},
+                {'logic_hash': upgrade.MAPPING_PREDECESSOR, 'role': 'architect', 'orchestration': {'node_id': self.owner}}))
+        self.tier = 'high'
+        done = fixture.OrchestrationTests.until(self, 'DONE', admitted)
+        self.assertEqual(upgrade.recorded(self.s, self.fid), stamp)
+        self.assertTrue(flow.info(self.s, self.fid)[1]['child_results'])
+        for child in machine.fork_children(self.s, self.owner):
+            self.assertEqual(machine.node(self.s, child)['binding'], stamp['current'])
+        self.assertTrue(done['data']['result']['admission']['admitted'])
+        self.assertEqual(machine.node(self.s, self.owner), old_root)
+        after = review_budget.usage(self.s, self.sid)
+        self.assertEqual(before['limits'], after['limits'])
+        self.assertTrue(all(after['used'][k] >= v for k, v in before['used'].items()))
+        self.assertEqual(repository_tools.records(self.s, self.sid)[:len(old_rows)], old_rows)
+
+    @patch('review_upgrade.release_pair', return_value=True)
+    def test_child_grant_replays_on_previous_root_after_reload_and_join(self, _):
+        import copy
+        import os
+        import allocation_recovery as allocation
+        import workspace_allocation
+        notice = self.stranded()
+        adopted = self.step(notice, event='restart_review', confirmed=True)
+        fork = machine.fork
+        def bounded(s, nid, proposals, *args, **kwargs):
+            proposals = copy.deepcopy(proposals)
+            proposals[0]['limits']['calls'] = 0.5
+            return fork(s, nid, proposals, *args, **kwargs)
+        with patch.object(machine, 'fork', side_effect=bounded):
+            out = fixture.OrchestrationTests.until(self, 'CHILDREN', adopted)
+        child, sibling = [r['id'] for r in out['children']]
+        ids = (self.owner, child, sibling)
+        with patch.dict(os.environ, {workspace_allocation.ENVIRONMENT_KEY: '{"enabled":false}'}):
+            stopped = self.step(out)
+        self.assertEqual(stopped['state'], 'PAUSED')
+        self.assertEqual(stopped['stop']['frame']['limiting_dimension'], 'calls')
+        nodes = {nid: machine.node(self.s, nid) for nid in ids}
+        before = {nid: machine.effective_limits(self.s, nodes[nid]) for nid in ids}
+        spent = {nid: machine.spent(self.s, nid) for nid in ids}
+        quoted = self.step(stopped, event='allocation_preview', armed=False)
+        proposal = quoted['allocation_proposal']
+        granted = self.step(quoted, event='allocation_grant', armed=False, confirmed=True, proposal=proposal)
+        self.s.close()
+        self.s = InvocationLedger(self.root / 'state.sqlite')
+        amount = proposal['additions']['calls']
+        for nid in ids:
+            expected = dict(before[nid])
+            if nid != sibling:
+                expected['calls'] += amount
+            self.assertEqual(machine.effective_limits(self.s, nodes[nid]), expected)
+            self.assertEqual(machine.spent(self.s, nid), spent[nid])
+        event = machine.events(self.s, self.owner)[-1]
+        self.assertEqual(allocation.quantitative_event_additions(self.s, nodes[self.owner], event), {'calls': amount})
+        with self.assertRaises(InvalidUpdate):
+            allocation.quantitative_event_additions(self.s, nodes[child], event)
+        for key in ('contract_hash', 'logic_hash', 'calibration_hash', 'session'):
+            changed = copy.deepcopy(proposal)
+            changed['binding'][key] = 'different'
+            self.assertFalse(upgrade.quantitative_parent_binding(self.s, nodes[self.owner], changed))
+        for changed in (dict(proposal, flow_id='unrelated'), dict(proposal, child_allocation=dict(
+                proposal['child_allocation'], branch=self.owner))):
+            self.assertFalse(upgrade.quantitative_parent_binding(self.s, nodes[self.owner], changed))
+        self.tier = 'high'
+        resumed = self.step(granted, event='resume')
+        first = self.step(resumed)
+        self.assertTrue(first['child']['result']['admission']['admitted'])
+        done = fixture.OrchestrationTests.until(self, 'DONE', first)
+        self.assertTrue(done['data']['result']['admission']['admitted'])
+        self.assertEqual(len(flow.info(self.s, self.fid)[1]['child_results']), 2)
+        self.assertEqual(machine.effective_limits(self.s, nodes[self.owner])['calls'],
+                         before[self.owner]['calls'] + amount)
+        self.assertEqual(machine.node(self.s, self.owner), nodes[self.owner])
+
+    @patch('review_upgrade.release_pair', return_value=True)
+    def test_replacement_child_preserves_policy_and_remaining_share(self, _):
+        from test_child_repair import ChildRepairTests
+        notice = self.stranded()
+        adopted = self.step(notice, event='restart_review', confirmed=True)
+        children = fixture.OrchestrationTests.until(self, 'CHILDREN', adopted)
+        stopped = ChildRepairTests.reject(self, children)
+        rejected = machine.node(self.s, children['children'][0]['id'])
+        charged = machine.spent(self.s, rejected['id'])
+        self.tier = 'mid'
+        resumed = self.step(stopped, event='resume')
+        replacement = machine.node(self.s, resumed['children'][0]['id'])
+        self.assertEqual(replacement['binding']['logic_hash'], self.s.logic_hash)
+        self.assertEqual(replacement['replacement_of'], rejected['id'])
+        self.assertEqual(replacement['permissions'], rejected['permissions'])
+        self.assertEqual(replacement['limits'], {k: v - charged[k] for k, v in
+                                               machine.effective_limits(self.s, rejected).items()})
+        done = fixture.OrchestrationTests.until(self, 'DONE', resumed)
+        self.assertTrue(done['data']['result']['admission']['admitted'])
+
+    @patch('review_upgrade.release_pair', return_value=True)
+    def test_changed_source_prevents_handoff(self, _):
+        notice = self.stranded()
+        (self.ws / 'part0.py').write_text('def part0(): return 100')
+        before = review_budget.usage(self.s, self.sid)
+        with self.assertRaisesRegex(InvalidUpdate, 'Static snapshot source changed'):
+            self.step(notice, event='restart_review', confirmed=True)
+        self.assertEqual(review_budget.usage(self.s, self.sid), before)
+        self.assertIsNone(upgrade.recorded(self.s, self.fid))
+
+    @patch('review_upgrade.release_pair', return_value=True)
+    def test_work_selected_alone_is_ineligible(self, _):
+        self.assertNotEqual(self.stranded(run_page=False)['recovery']['kind'], 'compatible_review_upgrade')
+
+    @patch('review_upgrade.release_pair', return_value=True)
+    def test_unattested_runner_is_ineligible(self, _):
+        self.assertNotEqual(self.stranded(runner=False)['recovery']['kind'], 'compatible_review_upgrade')
+
+
 class ContextProfileUpgradeTests(unittest.TestCase):
     tearDown = retained_fixture.RetainedRecoveryTests.tearDown
     provider = retained_fixture.RetainedRecoveryTests.provider

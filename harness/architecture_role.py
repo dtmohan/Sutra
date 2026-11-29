@@ -96,6 +96,11 @@ def validate(s,session,payload,proposal):
  t=proposal['tool'];kind=t['kind']
  if kind in ('read','search','list'):
   search_version=payload.get('discovery_search_version') if kind=='search' and payload.get('evidence_discovery_version')==4 else None
+  if payload.get('evidence_discovery_version') == 4:
+   names = payload['repository']['catalog']
+   if (kind in ('read', 'search') and t['target'] and t['target'] not in names
+       or kind == 'list' and t['line'] > len(names)):
+    raise InvalidUpdate('Requested location is outside the review evidence catalog')
   repo.request_check(s,session,kind,t['target'],t['query'],t['line'],t.get('cursor'),search_version=search_version)
  elif t['target'] or t['query'] or t['line']!=1 or t.get('cursor') is not None:raise InvalidUpdate('Report/clarify cannot request a tool')
  if kind=='report':

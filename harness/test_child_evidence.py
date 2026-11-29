@@ -55,6 +55,23 @@ class ChildEvidenceRecipeTests(unittest.TestCase):
         self.assertNotIn('harness/native_runtime.py', selected)
         self.assertEqual(selected, child.slice_excerpts(dict(old, child_evidence_version=1), self.data))
 
+    def test_fresh_child_uses_the_requested_subject_before_generic_entrypoints(self):
+        ui, core = 'app.py', 'domain/values.py'
+        header = '# Implements topological ordering of the queues.\n'
+        body = 'def run():\n' + '    queue.advance()\n' * 12
+        data = {'sources': {ui: 'def main():\n' + '    render()\n' * 180, core: header * 40 + body},
+                'graph': graph([{'id': 'run', 'path': core, 'name': 'run', 'line': 41},
+                                {'id': 'ui', 'path': ui, 'name': 'main', 'line': 1}])}
+        data['graph']['calls'] = [{'source': 'ui', 'path': ui}]
+        p = packet(child_evidence_version=6, request='Please review the topology',
+                   excerpt_bytes=100, child_checkpoint=[])
+        selected = child.slice_excerpts(p, data)
+        self.assertEqual(next(iter(selected)), core)
+        self.assertIn('queue.advance()', selected[core])
+        self.assertEqual(next(iter(child.slice_excerpts(dict(p, child_evidence_version=5), data))), ui)
+        p['child_checkpoint'] = [{'remaining': ['Read app.py'], 'citations': [], 'source_spans': {}}]
+        self.assertEqual(list(child.slice_excerpts(p, data))[0], 'app.py')
+
     def test_recovery_hints_and_qualified_symbols_select_fresh_function_bodies(self):
         source = 'def run():\n    return original_entry()\n\n' + '# Earlier module details.\n' * 30
         source += 'def activate():\n    return verified_native_owner()\n'
@@ -117,9 +134,51 @@ class ChildEvidenceRecipeTests(unittest.TestCase):
         self.assertNotIn('unrelated_later_effect()', advanced)
 
     def test_recipe_version_must_be_a_known_integer(self):
-        for version in (True, None, 0, 6, '2'):
+        for version in (True, None, 0, 7, '2'):
             with self.subTest(version=version), self.assertRaisesRegex(InvalidUpdate, 'child evidence recipe'):
                 child.slice_excerpts(packet(child_evidence_version=version), self.data)
+
+
+class ChildPacketIndexTests(unittest.TestCase):
+    def test_rankings_are_reused_only_for_the_same_snapshot_and_query(self):
+        nodes = [{'id': name, 'path': 'module.py', 'name': name, 'line': line}
+                 for line, name in enumerate(('handle', 'review_details'), 1)]
+        source_graph = graph(nodes)
+        data = {'graph': source_graph}
+        indexed = context.indexed_partition(data)['graph']
+        path, goal = 'module.py', 'Review the architecture'
+        for hint, first in [('', 'handle'), ('Inspect module.review_details', 'review_details')]:
+            expected = context.ranked_declarations(source_graph, path, goal, hint)
+            self.assertEqual(expected[0]['name'], first)
+            with patch.object(context, 'explicit_symbol', wraps=context.explicit_symbol) as rank:
+                selected = context.ranked_declarations(indexed, path, goal, hint)
+                self.assertEqual(selected, expected)
+                self.assertGreater(rank.call_count, 0)
+                selected.clear()
+                rank.reset_mock()
+                self.assertEqual(context.ranked_declarations(indexed, path, goal, hint), expected)
+                rank.assert_not_called()
+        source_graph['nodes'].append({'id': 'new', 'path': path, 'name': 'new', 'line': 3})
+        refreshed = context.indexed_partition(data)['graph']
+        self.assertEqual(len(context.ranked_declarations(refreshed, path, goal)), 3)
+        self.assertNotIn('rankings', data['graph'])
+
+    def test_fitted_spans_match_independent_replay_and_tampering_is_detected(self):
+        data = {'sources': {'a.py': 'def work():\n    return "å"\n'},
+                'graph': graph([{'id': 'w', 'path': 'a.py', 'name': 'work', 'line': 1}])}
+        original = packet(child_evidence_version=5, child_checkpoint=[])
+        indexed = context.indexed_partition(data)
+        built = copy.deepcopy(original)
+        spans = {}
+        built['excerpts'] = child.slice_excerpts(built, indexed, source_spans=spans)
+        context.evidence(built, indexed, selected_spans=spans)
+        replay = copy.deepcopy(original)
+        replay['excerpts'] = child.slice_excerpts(replay, data)
+        context.evidence(replay, data)
+        self.assertEqual(built, replay)
+        built['excerpt_spans']['a.py']['sha256'] = '0' * 64
+        with self.assertRaisesRegex(InvalidUpdate, 'delivered source spans changed'):
+            context.check(built, context.indexed_partition(data))
 
 
 class WholeLineEvidenceTests(unittest.TestCase):

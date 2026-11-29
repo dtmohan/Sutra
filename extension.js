@@ -322,7 +322,7 @@ function activate(context) {
       return data;
     } finally {if(!diagnostic){busy=false;panel?.webview.postMessage({type:'busy',value:sequence});}}
   }
-  function publishReview(data) {
+  function publishReview(data,coverageText='') {
     if(data.result)panel?.webview.postMessage({type:'result',data:data.result});
     panel?.webview.postMessage({type:'state',data:data.state});
     if(data.routing)output.appendLine('KARMA_ROUTED '+JSON.stringify(data.routing));
@@ -332,7 +332,7 @@ function activate(context) {
     const reportUri=vscode.Uri.parse('karma-preview:/review/'+id+'/Review.md');
     const sourceUri=vscode.Uri.parse('karma-preview:/review/'+id+'/Chat-source-map.md');
     const sources=(p.citations||[]).map(c=>'### '+c.path+'\n\n```\n'+c.quote+'\n```').join('\n\n');
-    previewDocuments.set(reportUri.toString(),data.report_markdown+'\n\n## Review evidence\n\nModel conclusions are unverified. Source anchors were checked against fresh reads.\n\n'+sources+'\n\n## Outstanding checks\n\n'+(p.remaining||[]).map(x=>'- '+x).join('\n')+(data.report_review?'\n\n## Claim review details\n\n```json\n'+JSON.stringify(data.report_review,null,2)+'\n```':'')+'\n\nProtocol invocation: '+id+'\n\n[Full static source map]('+sourceUri.toString()+')');
+    previewDocuments.set(reportUri.toString(),data.report_markdown+(coverageText?'\n\n'+coverageText:'')+'\n\n## Review evidence\n\nModel conclusions are unverified. Source anchors were checked against fresh reads.\n\n'+sources+'\n\n## Outstanding checks\n\n'+(p.remaining||[]).map(x=>'- '+x).join('\n')+(data.report_review?'\n\n## Claim review details\n\n```json\n'+JSON.stringify(data.report_review,null,2)+'\n```':'')+'\n\nProtocol invocation: '+id+'\n\n[Full static source map]('+sourceUri.toString()+')');
     if(data.diagram)previewDocuments.set(sourceUri.toString(),data.diagram);
     lastReview=data;
     return {reportUri:reportUri.toString(),sourceUri:sourceUri.toString()};
@@ -652,12 +652,14 @@ function activate(context) {
         if(flow.child)childUsage=tokens.merge(childUsage,flow.child.result?.token_usage);
       }
       const data=flow.data;if(!data)throw new Error('No admitted review result is available.');
+      const coverageText=nativeProvider.mappingCoverageText(flow.mapping_exclusions,data.coverage?.evidence);
+      if(coverageText)data.mapping_coverage_text=coverageText;
       data.result.token_usage=tokens.merge(childUsage,data.result.token_usage);
       data.state=await request({op:'state'},token,true);
       panel?.webview.postMessage({type:'state',data:data.state});panel?.webview.postMessage({type:'chat-result',data});
       output.appendLine('KARMA_CHAT_ROUTE '+JSON.stringify(data.route));
       if(data.diagram){const uri=vscode.Uri.parse('karma-preview:/'+data.state.session+'/'+data.result.invocation_id+'/Chat-source-map.md');previewDocuments.set(uri.toString(),data.diagram);data.diagramUri=uri;}
-      publishReview(data);return data;
+      publishReview(data,coverageText);return data;
     }finally{sequence=false;panel?.webview.postMessage({type:'busy',value:false});}
   }
   if(vscode.chat?.createChatParticipant){
@@ -679,7 +681,8 @@ function activate(context) {
         if(data.notice){stream.markdown(data.notice.message);entryButtons(stream,data.notice.kind==='workflow');return;}
         stream.markdown(`**${data.route.tier} · ${data.route.model}** — ${data.route.reason}\n\n`);
         if(data.result.admission.admitted){const p=data.result.accepted_output;const md=new vscode.MarkdownString(data.report_markdown||p.answer);md.isTrusted=false;stream.markdown(md);
-          stream.markdown(`\n\nMapped ${data.coverage.mapped_files}/${data.coverage.source_files} files. This answer inspected excerpts from ${data.source_files.join(', ')}.\n\nRemaining: ${p.remaining.join('; ')||'No further step proposed.'}`);
+          const coverage=data.mapping_coverage_text||`Mapped ${data.coverage.mapped_files}/${data.coverage.source_files} files. This answer inspected excerpts from ${data.source_files.join(', ')}.`;
+          stream.markdown(`\n\n${coverage}\n\nRemaining: ${p.remaining.join('; ')||'No further step proposed.'}`);
         }else stream.markdown('The response was withheld by Sutra checks. '+data.result.admission.errors.join('; '));
         stream.markdown('\n\n---\nSutra · '+tokens.compact(data.result.token_usage));
         stream.button({command:'karma.openUsage',title:'Open Sutra Monitor'});

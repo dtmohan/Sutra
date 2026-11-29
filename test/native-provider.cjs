@@ -156,6 +156,35 @@ function setup(saved={}){
  assert(!body.includes('protocol invocation'));assert(!body.includes('Remaining:'));
  checks.push('structured workspace report retains Markdown spacing, opens verified diagram, and moves raw IDs into review details');
  {
+  const host=setup();await host.arm();host.kind('report');
+  const backend=host.deps.request;
+  let publishedCoverage;
+  host.deps.publishReview=(_data,note)=>{publishedCoverage=note;return {reportUri:'karma-preview:/review/report/Review.md'};};
+  host.deps.request=async(m,t)=>{
+   const out=await backend(m,t);
+   if(out.state==='DONE'&&out.data?.result){
+    out.mapping_exclusions={mapped_files:740,source_files:741,count:1,reason:'file_exceeds_page_cap',
+     files:[{path:'playwright-report/index.html',bytes:672134,limit_bytes:524288}]};
+    out.data.report_markdown='Architecture findings';
+    out.data.coverage={evidence:{fresh_snapshot_files:741,excerpt_files:['entry.ts','tools.ts'],child_reports:2}};
+   }
+   return out;
+  };
+  const answer=(await host.send()).map(p=>p.value||'').join('');
+  assert.match(answer,/Sutra mapped 740 of 741 source files/);
+  assert.match(answer,/1 file exceeded the mapping page limit/);
+  assert(answer.includes('playwright-report/index.html ('+(672134).toLocaleString()+' bytes against a '+(524288).toLocaleString()+'-byte limit)'));
+  assert.match(answer,/synthesis model received source excerpts from 2 files/);
+  assert(!answer.includes('741 freshly mapped'));
+  assert(publishedCoverage?.includes('Sutra mapped 740 of 741')&&answer.includes(publishedCoverage));
+  const {mappingCoverageText}=require('../native_provider');
+  const note=mappingCoverageText({mapped_files:9,source_files:13,count:4,reason:'file_exceeds_page_cap',
+    files:[{path:'bad[link](x).html',bytes:50,limit_bytes:32}]});
+  assert.match(note,/4 files exceeded the mapping page limit/);assert(!note.includes('[link](x)'));
+  assert(!note.includes('received source excerpts'));
+  checks.push('bounded review chat and review details distinguish the mapped total from synthesis excerpts and name an oversized file with measured sizes and the full omission count');
+ }
+ {
   for(const outcome of ['exhausted','recoverable','timeout']){
    const recoverable=outcome==='recoverable';
    const host=setup();await host.arm();let terminal,stackChat,continues=0;
@@ -750,6 +779,21 @@ function setup(saved={}){
   assert(parts.some(p=>p.value?.includes('one bounded replacement')));
   assert.equal(rejected.controller.status().routing.stage,'paused');assert(!rejected.token.token.isCancellationRequested);
   checks.push('rejected child output is a saved validation pause with bounded-retry guidance rather than a failed or cancelled parent request');
+ }
+ {
+  const stalled=setup();await stalled.arm();const original=stalled.deps.request;
+  stalled.deps.request=async(m,t)=>{
+   const result=await original(m,t);
+   if(m.op==='orchestrate'&&result.state==='CODING')return {...result,state:'PAUSED',stop:{
+    status:'unchanged_checkpoint',error:'The mapping step returned to the same saved checkpoint.',resume_phase:'MAPPING'}};
+   return result;
+  };
+  const parts=await stalled.send();
+  assert(parts.some(p=>p.value?.includes('mapping step returned to the same saved checkpoint')));
+  assert(parts.some(p=>p.value?.includes('Resume to retry this stage')));
+  assert.equal(stalled.controller.status().pending.stop.status,'unchanged_checkpoint');
+  assert.equal(stalled.controller.status().routing.stage,'paused');
+  checks.push('a genuine unchanged checkpoint explains the stalled stage in chat and keeps the saved request available for explicit resume');
  }
  {
   const repeated=setup();await repeated.arm();const original=repeated.deps.request;
@@ -2281,14 +2325,18 @@ function setup(saved={}){
   assert.equal(localRequests[0].armed,false);
   assert.equal(host.controller.status().routing.stage,'local_greeting');
 
+  const evening=await host.send('auto',[...transcript,message('Hello, good evening')],options);
+  assert(evening.some(p=>p.value?.includes('KARMA_CONTEXT_V1:'+parent+':')));
+  assert.deepEqual(localRequests.map(row=>row.prompt),['  Hello there!  ','Hello, good evening']);
+  assert.equal(localRequests[1].models,undefined);
   host.deps.configureModels=configureModels;
-  await host.send('auto',[{role:2,content:hello},message('Hello there! Can you explain Cedar?')],options);
+  await host.send('auto',[{role:2,content:hello},message('Hello, good evening. Can you explain Cedar?')],options);
   assert.equal(host.calls.at(-1).parent,parent);
   await assert.rejects(host.send('auto',[message('Hello')],{...options,toolMode:2,tools:[{name:'karma_native_action'}]}),/No admitted action/);
   await host.commands['karma.toggleThinkingForNextRequest']();
   await host.send('auto',[message('Hello')],options);
   assert.equal(host.calls.at(-1).think_for_turn,true);
-  assert.equal(localRequests.length,1);
+  assert.equal(localRequests.length,2);
   checks.push('standalone Auto greetings skip discovery and model dispatch while preserving the signed conversation checkpoint and honoring Required tool mode and explicit Thinking On');
  }
  for(const approve of [false,true]){

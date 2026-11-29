@@ -67,6 +67,18 @@ class ReviewSourceReceiptTests(unittest.TestCase):
         self.assertIsNone(cached)
         self.assertEqual(review_budget.usage(self.s, self.sid), before)
 
+    def test_workspace_reranking_reuses_the_paid_order_and_receipts(self):
+        self.set_up_review()
+        receipts, snapshot, plan = self.sources()
+        spent = review_budget.usage(self.s, self.sid)
+        self.candidates.reverse()
+        with patch('static_runtime.build_partition', side_effect=AssertionError('repeated acquisition')):
+            again, current, reused = self.sources()
+        self.assertEqual(again, receipts)
+        self.assertEqual(current['versions'], snapshot['versions'])
+        self.assertEqual(reused['selected'], plan['selected'])
+        self.assertEqual(review_budget.usage(self.s, self.sid), spent)
+
     def test_sizing_paid_receipts_does_not_require_or_grant_execution_funding(self):
         self.set_up_review()
         receipts, original, _ = self.sources()

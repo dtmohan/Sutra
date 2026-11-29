@@ -37,7 +37,9 @@ const browserApprovalPause=flow=>flow?.state==='NEED_TOOL_APPROVAL'&&!!flow.brow
 const DOCUMENT_EVIDENCE=/^\s*(?:document|r[eé]sum[eé]|cv|cover[ -]+letter)[ \t]+text:[ \t]*\r?\n\s*\S/i;
 const WORKSPACE_EVIDENCE=/^(?:use this workspace[.!?]*|workspace files:[ \t]*\r?\n\s*\S[\s\S]*)$/i;
 const BROWSER_ENTRY_EVIDENCE=/^[\x60'"]?(?:[\p{L}\p{N}_.-]+\/)*[\p{L}\p{N}_.-]+\.html?[\x60'"]?$/iu;
-const standaloneGreeting=prompt=>typeof prompt==='string'&&/^[ \t\r\n]*(?:hello(?: there)?|hi(?: there)?|hey)[.!?]*[ \t\r\n]*$/i.test(prompt);
+const greetingPattern=require('./harness/standalone-greeting.json').pattern;
+const greetingUtterance=new RegExp('^[ \\t\\r\\n]*(?:'+greetingPattern+')[ \\t\\r\\n]*$','i');
+const standaloneGreeting=prompt=>typeof prompt==='string'&&prompt.length<=1800&&greetingUtterance.test(prompt);
 function browserProposal(flow){
   const proposal=flow.browser_proposal;
   if(proposal?.version!==1||proposal.browser!=='Chrome'||proposal.profile!=='standalone-html'||proposal.network_allowed!==false||
@@ -145,6 +147,31 @@ function observationText(observations, final=false){
     if(a.issues?.length)lines.push('','Observation issues: '+a.issues.map(safe).join('; '));
   }else lines.push('','Completion assessment: '+safe(a?.status||'not recorded')+'.');
   return lines.join('\n')+'\n\n';
+}
+function mappingCoverageText(exclusions,evidence){
+  if(exclusions?.reason!=='file_exceeds_page_cap'||!Number.isSafeInteger(exclusions.count)||exclusions.count<=0)return '';
+  const {mapped_files:mapped,source_files:total,count}=exclusions;
+  const noun=(number,singular)=>number===1?singular:singular+'s';
+  const lines=[];
+  if(Number.isSafeInteger(mapped)&&Number.isSafeInteger(total)&&mapped>=0&&mapped<=total)
+    lines.push(`Sutra mapped ${mapped.toLocaleString()} of ${total.toLocaleString()} source files.`);
+  lines.push(`${count.toLocaleString()} ${noun(count,'file')} exceeded the mapping page limit and ${count===1?'was':'were'} excluded from the source map.`);
+  const file=exclusions.files?.[0];
+  if(typeof file?.path==='string'&&file.path){
+    const name=file.path.replace(/[\x00-\x1f\x7f]/g,' ').replace(/[\\`*_{}\[\]()<>#|!]/g,'\\$&');
+    const sizes=Number.isSafeInteger(file.bytes)&&Number.isSafeInteger(file.limit_bytes)
+      ?` (${file.bytes.toLocaleString()} bytes against a ${file.limit_bytes.toLocaleString()}-byte limit)`:'';
+    lines.push((count===1?'The excluded file was ':'One excluded file was ')+name+sizes+'.');
+  }
+  if(Array.isArray(evidence?.excerpt_files)){
+    const excerpts=evidence.excerpt_files.length;
+    lines.push(`The synthesis model received source excerpts from ${excerpts} ${noun(excerpts,'file')}.`);
+  }
+  if(Number.isSafeInteger(evidence?.child_reports)&&evidence.child_reports>0)
+    lines.push(`The review included ${evidence.child_reports} child ${noun(evidence.child_reports,'report')}.`);
+  const followups=Array.isArray(evidence?.followup_files)?evidence.followup_files.length:evidence?.followup_files;
+  if(Number.isSafeInteger(followups)&&followups>0)lines.push(`Follow-up reads covered ${followups} ${noun(followups,'file')}.`);
+  return '**Review coverage**\n\n'+lines.join(' ');
 }
 function reviewOutputStopText(stop){
   const format=value=>Number.isSafeInteger(value)&&value>=0?value.toLocaleString():undefined;
@@ -888,7 +915,11 @@ function install(vscode,context,deps){
     const reason=details.length?details.join('\n'):(stop.status||'Inspect Sutra Monitor for details.');
     audit.stage='paused';audit.message=reason;publish();
     let guidance='Resolve the reported cause before resuming.';
-    if(stop.status==='provider_wait'){
+    if(stop.status==='model_preparation_timeout'){
+      guidance='Resume to retry the saved stage once. If preparation remains slow, choose another configured model before resuming.';
+    }else if(stop.status==='unchanged_checkpoint'){
+      guidance='Resume to retry this stage from the saved checkpoint using the remaining allocation.';
+    }else if(stop.status==='provider_wait'){
       guidance='Check that the local provider is available. If it is handling other work, wait for that work to finish, then send **continue** here. The failed call remains charged; no automatic retry or model escalation was attempted.';
     }else if(stop.status==='resource_wait'){
       const blocker=stop.blocker||stop.measurement?.blocker;
@@ -1544,6 +1575,7 @@ function install(vscode,context,deps){
                 return;
               }
               flow={...cachedFlow,task_stack:inspected.task_stack,focused_flow:inspected.focused_flow,
+                mapping_exclusions:inspected.mapping_exclusions??cachedFlow.mapping_exclusions,
                 recovery:inspected.recovery,report_sections:inspected.report_sections,action_receipt:inspected.action_receipt,
                 browser_observation:inspected.browser_observation,browser_result:inspected.browser_result};
               await rememberFlow(flow,retained.thinkForTurn,chatKey,stackChat);
@@ -1868,7 +1900,8 @@ function install(vscode,context,deps){
         if(!data){progress.report(new vscode.LanguageModelTextPart(flow.state==='AWAITING_ACTION'?'The saved proposal is awaiting action confirmation. Ask for a fresh proposal if its confirmation is no longer available.':'This workflow has finished. Send a new request to continue.'));return;}
         if(data?.notice){audit.stage='guidance';progress.report(new vscode.LanguageModelTextPart(data.notice.message+'\n\nSutra setup guidance — no model invocation.'));return;}
         if(!data?.result)throw new Error(data?.notice?.message||'No governed response available.');
-        const reviewLinks=deps.publishReview(data);lastRoute=data.route?.model||data.result.model||'';publish();
+        const coverageText=mappingCoverageText(flow.mapping_exclusions,data.coverage?.evidence);
+        const reviewLinks=deps.publishReview(data,coverageText);lastRoute=data.route?.model||data.result.model||'';publish();
         const assessmentText=observationText(flow.task_observations,true);
         const r=data.result;recordUsage(r);audit.invocationId=r.invocation_id;audit.model=lastRoute;audit.stage=r.admission.admitted?'admitted':'withheld';
         if(!r.admission.admitted){
@@ -1898,7 +1931,9 @@ function install(vscode,context,deps){
         if(assessmentText){audit.taskObservations=flow.task_observations;publish();}
         const evidence=data.coverage?.evidence;
         if(data.coverage?.deferred_files>0)progress.report(new vscode.LanguageModelTextPart(`Source paging: ${data.coverage.fresh_selected_files} fresh files selected; ${data.coverage.deferred_files} mapped files deferred to stay within the current allowance. This response covers the selected evidence.\n\n`));
-        if(evidence){
+        if(coverageText){
+          progress.report(new vscode.LanguageModelTextPart(coverageText+'\n\n'));
+        }else if(evidence){
           const followupCount=Array.isArray(evidence.followup_files)?evidence.followup_files.length:evidence.followup_files;
           const followups=Number.isInteger(followupCount)&&followupCount>0?`; governed follow-up reads from ${followupCount} files`:'';
           progress.report(new vscode.LanguageModelTextPart(`Evidence delivered: ${evidence.fresh_snapshot_files} freshly mapped files; source excerpts from ${evidence.excerpt_files.length} files; ${evidence.child_reports} child reports${followups}. This is a bounded review, not an exhaustive semantic audit.\n\n`));
@@ -2017,4 +2052,4 @@ function install(vscode,context,deps){
     clearAccess('Chat disconnected. The runner retains its current request.',false);
   }};
 }
-module.exports={install,latestRequest,observationText,conversationMarkdown};
+module.exports={install,latestRequest,observationText,conversationMarkdown,mappingCoverageText};

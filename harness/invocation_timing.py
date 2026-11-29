@@ -1,5 +1,5 @@
 """Host-only report transport limits; financial/token profiles stay unchanged."""
-from context_manager import InvalidUpdate
+from context_manager import InvalidUpdate, canonical, sha
 
 DEFAULT_SECONDS = 150
 LONG_SECONDS = 360
@@ -63,6 +63,11 @@ def plan(provider, role, payload, *, ledger=None, run_id=None):
         if task is not None:
             frames.append({'limits': task['limits'], 'used': task['used']})
         remaining = min(frame['limits']['seconds'] - frame['used']['seconds'] for frame in frames)
+        from lifecycle import remaining as bridge_remaining
+        bridge = bridge_remaining()
+        if bridge is not None:
+            # Leave time for the final headroom check as well as settlement.
+            remaining = min(remaining, bridge - BRIDGE_HEADROOM - 1)
         seconds = max(DEFAULT_SECONDS, min(seconds, math.floor(remaining)))
     # The gateway rechecks this proposed duration together with every other
     # reservation immediately before dispatch.
@@ -110,3 +115,25 @@ def require_headroom(value):
     available = remaining()
     if available is not None and available < value['seconds'] + BRIDGE_HEADROOM:
         raise BridgeStepRequired(value['seconds'], max(0, available))
+
+
+def check_dispatch_window(value, provider, role, system, payload, schema, *, packet=None):
+    """Keep only the identity of the undelivered call when reporting a short bridge."""
+    try:
+        require_headroom(value)
+    except BridgeStepRequired as exc:
+        if packet is None:
+            # Legacy providers receive extra host fields, including new run
+            # nonces. A new nonce does not change the work being requested.
+            from model_packet import build
+            packet = build(system, payload, schema)
+        budget = provider.budget
+        exc.model = provider.model
+        exc.role = role
+        exc.intent_hash = sha(canonical({
+            'role': role, 'model': provider.model, 'packet': packet or [system, payload, schema],
+            'identity': getattr(provider, 'dispatch_identity', None), 'source_receipts': payload.get('snapshot_receipts'),
+            'thinking': getattr(provider, 'thinking', None),
+            'context_limit': budget.context_limit, 'context_window': getattr(budget, 'context_window', None),
+            'response_reserve': budget.response_reserve}))
+        raise

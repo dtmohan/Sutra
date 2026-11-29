@@ -242,8 +242,16 @@ def mechanism_packet_excerpts(p, data, *, source_spans=None):
     bases, chosen_symbols = {}, []
     followups = data.get('followups', {})
     selected, remaining = {}, p['excerpt_bytes']
+    weights = {}
+    if 'parent_evidence_focus_version' in p:
+        version = p['parent_evidence_focus_version']
+        if type(version) is not int or version != 1:
+            raise InvalidUpdate('Unsupported parent evidence selection recipe')
+        weights = context.mapped_focus_weights(p['request'], data['sources'], data['graph'])
     explicit = [(path, entry) for path, entry in followups.items()
                 if entry.get('line', 1) > 1 or p.get('parent_source_funding_version') == 1]
+    if weights:
+        explicit.sort(key=lambda item: -weights.get(item[0], 0))
     share = max(512, remaining // min(3, max(1, len(explicit))))
     if p.get('parent_source_funding_version') != 1:
         share = min(2400, share)
@@ -276,7 +284,8 @@ def mechanism_packet_excerpts(p, data, *, source_spans=None):
                               if node['path'] != path or 1 <= node['line'] <= len(sources[path].splitlines())]
     notes = [item for child in p.get('child_results', ()) for item in child.get('remaining_unverified', ())]
     preferred, hints = context.retrieval_hints(notes, sources)
-    preferred = list(dict.fromkeys([*followups, *preferred]))
+    ranked_focus = sorted(weights, key=lambda path: (-weights[path], path))
+    preferred = list(dict.fromkeys([*followups, *ranked_focus, *preferred]))
     sources = {path: text for path, text in sources.items() if path not in selected}
     return dict(selected, **excerpts(sources, context.query(p), remaining, graph, recipe_version=3,
                     preferred_paths=preferred, symbol_hints=hints + '\n' + '\n'.join(chosen_symbols),
@@ -732,12 +741,14 @@ def preflight(s, sid, packet, provider, real):
         raise context_failure(s, probe, provider, allocation, exc) from exc
 
 
-def mapped_candidates(s, meta, workspace):
-    """Use receipt-backed names for planning, even if their contents changed."""
+def mapped_candidates(s, meta, workspace, request, query):
+    """Use committed map hints for planning. Selected sources still require fresh verification."""
     import repository_tools as repo
     sid = meta['active']
     catalog = set(repo.catalog(s, sid))
     inventory = repo.inventory(Path(workspace), s.snapshot(sid)['constraints']['allowed_paths'], automatic=True)
+    eligible = catalog.intersection(inventory)
+    profile = context.MappedFocus(request)
     paths = set()
     for page in meta.get('auto', {}).get('pages', ()):
         if page.get('superseded'):
@@ -752,10 +763,12 @@ def mapped_candidates(s, meta, workspace):
                 result['versions'] != page['versions'] or set(result['versions']) != set(page['files'])):
             raise InvalidUpdate('Mapped source names differ from their receipt')
         paths.update(result['versions'])
-    available = paths.intersection(catalog, inventory)
+        profile.observe({p: body for p, body in result['sources'].items()
+                         if p in eligible and p in result['versions']}, result['graph'])
+    available = paths.intersection(eligible)
     if not any(Path(path).suffix in auto.CODE for path in available):
         raise InvalidUpdate('No supported mapped source remains in scope. Refresh the source map before continuing.')
-    return available, sum(Path(path).suffix in auto.CODE for path in inventory)
+    return context.mapped_source_order(available, profile, query), sum(Path(path).suffix in auto.CODE for path in inventory)
 
 
 def prose_review_supported(packet):
@@ -807,6 +820,8 @@ def answer(s,meta,workspace,root,request,provider=None,review_provider=None):
          'claim_source_version': 2, 'evidence_line_version': 1}
     if 'review_intent_version' in intent_packet:
         p['review_intent_version'] = intent_packet['review_intent_version']
+    if report.requested(p) and (not repair_state or 'parent_evidence_focus_version' in repair_state['packet']):
+        p['parent_evidence_focus_version'] = 1
     judgment_version = repair_state['packet'].get('review_judgment_version') if repair_state else REVIEW_JUDGMENT_VERSION
     if judgment_version is not None:
         p['review_judgment_version'] = judgment_version
@@ -889,8 +904,7 @@ def answer(s,meta,workspace,root,request,provider=None,review_provider=None):
     small, broad = route(1, 1)['model'], route(4, 4)['model']
     if small == broad:
         prepare(small)
-    candidates, source_count = mapped_candidates(s, meta, workspace)
-    files = context.ordered_sources(candidates, None, context.query(p))
+    files, source_count = mapped_candidates(s, meta, workspace, prompt, context.query(p))
     from review_source_receipts import acquire
     receipts, data, page_plan = acquire(
         s, meta, workspace, root, request, files, real=real,
@@ -1378,7 +1392,7 @@ def check_parent_output_dispatch(s, sid, packet, model, model_identity):
 def resume_parent_output(s, meta, workspace, root, request, checkpoint, provider=None, review_provider=None):
     """Reattempt the saved parent writer with original evidence and remaining spending."""
     import orchestration as machine
-    from invocation_timing import plan, require_headroom
+    from invocation_timing import plan, check_dispatch_window
     from parent_synthesis import linked_to
     from remote_context import supports_parent_output_recovery
     sid = meta['active']
@@ -1416,7 +1430,7 @@ def resume_parent_output(s, meta, workspace, root, request, checkpoint, provider
     data = request_check(s, sid, packet)
     fmt = schema(packet)
     charge = provider.budget.check(SYSTEM, packet, fmt)
-    require_headroom(plan(provider, 'chat_reviewer', packet))
+    check_dispatch_window(plan(provider, 'chat_reviewer', packet), provider, 'chat_reviewer', SYSTEM, packet, fmt)
     run = s.begin_run(sid, packet['request'], [], None, max_calls=1, max_repairs=0)
     try:
         s.reserve(run, 'ATTEMPT', {'attempt': 0})
@@ -1645,6 +1659,11 @@ def _finish_answer(s, meta, workspace, root, request, out, p, data, reviewer, *,
         cases = p.get('case_requirements')
         markdown = (review_cases.markdown(cases, out['accepted_output']) if cases
                     else report.markdown(out['accepted_output']))
+        if not cases and (evidence := out['accepted_output'].get('claim_evidence')):
+            from claim_pages import source_paths
+            scope_note = report.citation_scope((row['path'] for row in evidence), source_paths(p))
+            if scope_note:
+                markdown += '\n\n' + scope_note
     return {'result':out,'route':choice,'coverage':dict(record['coverage'],evidence=p['evidence_coverage']),'source_files':list(p['excerpts']),
             **({'output_stop': output_stop} if output_stop else {}),
             'claim_review_stop':claim_review_stop, 'claim_review_pending':claim_review_pending,

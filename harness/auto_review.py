@@ -11,6 +11,7 @@ import review_budget as budget
 from orchestration import OrchestrationStop
 
 CODE=analysis.SOURCE_EXTENSIONS
+PAGE_SIZE_FAILURE='File exceeds this page byte allocation; increase review_page_kib in a new contract.'
 
 def failure_environment(s,sid):
  # A failed parse belongs to its parser, allocation and task, not just its source.
@@ -110,10 +111,32 @@ def select_files(s,meta,workspace,st):
  for p in candidates:
   length=repo.source_size(workspace,p)
   if size+length>cap:
-   if not primary:fail_page(a,workspace,p,'File exceeds this page byte allocation; increase review_page_kib in a new contract.',cap)
+   if not primary:fail_page(a,workspace,p,PAGE_SIZE_FAILURE,cap)
    continue
   selected.append(p);primary.append(p);size+=length
  return selected,primary
+
+def oversized_remainder(workspace, catalog, valid, status, constraints, goal):
+ """Allow partial workspace coverage only when size accounts for the entire remainder."""
+ if (constraints.get('allowed_paths')!=['.'] or not valid or not status['mapped_files']
+     or status.get('error') or not status['pending_files']):
+  return None
+ mapped={name for page in valid for name in page['primary_files']}
+ pending=sorted(name for name in catalog if Path(name).suffix in CODE and name not in mapped)
+ if len(pending)!=status['pending_files']:
+  return None
+ limit=constraints['review_page_kib']*1024
+ files=[]
+ for name in pending:
+  if status['failures'].get(name)!=PAGE_SIZE_FAILURE or Path(name).name.casefold() in goal.casefold():
+   return None
+  size=repo.source_size(workspace,name)
+  if size<=limit:
+   return None
+  if len(files)<8:
+   files.append({'path':name,'bytes':size,'limit_bytes':limit})
+ return {'reason':'file_exceeds_page_cap','mapped_files':status['mapped_files'],
+         'source_files':status['source_files'],'count':len(pending),'files':files}
 
 def dependency_hints(graph,names):
  # Retrieval hints only. Only the compiler may produce actual graph edges.
@@ -134,6 +157,7 @@ def step(s,meta,workspace,root,request,provider=None):
  c=s.snapshot(meta['active'])['constraints']
  if not c.get('auto_review'):raise InvalidUpdate('Start an automatic codebase review first')
  a=meta.setdefault('auto',{'pages':[],'failures':{}});a['status']='running';a.pop('error',None);a.pop('stop_frame',None);result=None
+ page_progress=None
  try:
   # Refresh the directory TOC on every page; source bodies are never cached.
   catalog=repo.execute(s,meta['active'],workspace,root,'catalog',resource_check=provider is None)
@@ -145,6 +169,11 @@ def step(s,meta,workspace,root,request,provider=None):
   retry=next((p for p in reversed(valid) if p.get('explanation_status')=='pending'),None) if request.get('explain',True) else None
   files,primary=(retry['files'],retry['primary_files']) if retry else select_files(s,meta,workspace,st)
   if not primary:
+   if request.get('allow_oversized_omissions') and c.get('review_only') is True:
+    excluded=oversized_remainder(workspace,catalog['result']['files'],valid,st,c,s.snapshot(meta['active'])['goal'])
+    if excluded:
+     a['status']='bounded_source_pass'
+     return {'result':None,'auto':dict(st,status=a['status']),'mapping_exclusions':excluded}
    a['status']='structural_pass_complete' if st['pending_files']==0 and st['source_files'] else 'needs_attention'
    if st.get('error'):a['error']=st['error']
    return {'result':None,'auto':status(s,meta,workspace)}
@@ -167,14 +196,21 @@ def step(s,meta,workspace,root,request,provider=None):
    except (budget.BudgetStop, OrchestrationStop):raise
    except InvalidUpdate as exc:
     if 'RESOURCE_WAIT' in str(exc):raise
-    with s.db:s._audit('AUTO_PAGE_SPLIT',{'session':meta['active'],'files':files,'reason':str(exc)})
+    with s.db:
+     s._audit('AUTO_PAGE_SPLIT',{'session':meta['active'],'files':files,'reason':str(exc)})
+     if len(primary)==1:
+      rejection=s.db.execute('SELECT event_hash FROM page_audit ORDER BY seq DESC LIMIT 1').fetchone()[0]
     if len(primary)==1:
-     fail_page(a,workspace,primary[0],str(exc),c['review_page_kib']*1024);a['status']='page_rejected';return {'result':None,'auto':status(s,meta,workspace)}
+     fail_page(a,workspace,primary[0],str(exc),c['review_page_kib']*1024)
+     a['status']='page_rejected'
+     return {'result':None,'auto':status(s,meta,workspace),
+             'page_progress':{'receipt':rejection,'path':primary[0]}}
     primary=primary[:max(1,len(primary)//2)];files=[p for p in files if Path(p).name=='tsconfig.json' or p in primary]
   data=row['result'];graph=data['graph'];page={'receipt':row['id'],'versions':data['versions'],'read_limit':data['read_limit'],'primary_files':primary,'files':files,'call_count':len(graph['calls']),'resolved':sum(bool(c['target']) for c in graph['calls']),'invocation_id':None,'model':None,'explained_sites':[]}
   if retry:retry['superseded']=True
   page['explanation_status']='pending' if request.get('explain',True) and graph['calls'] else 'not_requested'
   a['pages'].append(page);a['last_page']={'receipt':row['id'],'files':primary,'calls':page['call_count'],'resolved':page['resolved']};a['preferred']=dependency_hints(graph,repo.catalog(s,meta['active']))
+  page_progress={'receipt':row['id']}
   for p in primary:a['failures'].pop(p,None)
   if request.get('explain',True) and graph['calls']:
    model=provider.model if provider else request.get('model') or meta.get('model') or 'qwen3.6:35b'
@@ -206,7 +242,7 @@ def step(s,meta,workspace,root,request,provider=None):
  except (InvalidUpdate,PageFault) as exc:
   a.pop('resource_stop',None)
   a['status']='resource_wait' if 'RESOURCE_WAIT' in str(exc) else 'needs_attention';a['error']=str(exc)
- return {'result':result,'auto':dict(status(s,meta,workspace),stop_frame=a.get('stop_frame'),error=a.get('error'),resource_stop=a.get('resource_stop') if a['status']=='resource_wait' else None)}
+ return {'result':result,'page_progress':page_progress,'auto':dict(status(s,meta,workspace),stop_frame=a.get('stop_frame'),error=a.get('error'),resource_stop=a.get('resource_stop') if a['status']=='resource_wait' else None)}
 
 def report(s,meta,workspace):
  st=status(s,meta,workspace);valid,_=current_pages(s,meta,workspace);edges=set();notes=st['notes'];diagnostics=0;calls=0

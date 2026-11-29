@@ -340,6 +340,7 @@ def execute(s,session,workspace,root,kind,*,target='',query='',line=1,cursor=Non
  if replayed and read_profile is None and host_discovery is None:return replayed
  request_check(s,session,kind,target,query,line,cursor,search_version=search_version)
  planned_read=False;discovery=False;request_payload=None;envelope=None
+ offered_catalog=None
  if invocation_id:
   p=s.load_result(session,invocation_id)
   expected={'kind':kind,'target':target,'query':query,'line':line}
@@ -358,6 +359,11 @@ def execute(s,session,workspace,root,kind,*,target='',query='',line=1,cursor=Non
   if discovery:
    from review_discovery import authorize_tool
    authorize_tool(s,session,request_payload)
+   # Discovery's checked catalog can be narrower than this task's grants when
+   # the requested overview proceeds with partial mapping coverage.
+   if kind in ('list','search'):
+    current=set(catalog(s,session))
+    offered_catalog=[name for name in request_payload['repository']['catalog'] if name in current]
  if host_discovery is not None:
   if not automatic or kind!='read' or invocation_id or cursor is not None or query:
    raise InvalidUpdate('Invalid targeted discovery operation')
@@ -382,7 +388,8 @@ def execute(s,session,workspace,root,kind,*,target='',query='',line=1,cursor=Non
   # This version already has a committed automatic catalog and a governed
   # source-byte allocation. Keep the historical 64KB tool profile unchanged.
   read_limit=c['review_page_kib']*1024
-  names=[target] if kind=='read' or (kind=='search' and search_version==1 and target) else catalog(s,session)
+  names=([target] if kind=='read' or (kind=='search' and search_version==1 and target)
+         else offered_catalog if offered_catalog is not None else catalog(s,session))
   sizes=[source_size(workspace,name) for name in names]
   source_limits={name:max(1,size) for name,size in zip(names,sizes)}
   source_charge=max(1,sum(sizes))
@@ -418,7 +425,9 @@ def execute(s,session,workspace,root,kind,*,target='',query='',line=1,cursor=Non
    from orchestration import admit,ACTIVE,node
    if ACTIVE.get() and node(s,ACTIVE.get())['kind']=='branch' and kind not in ('read','api_index','static_map'):
     raise InvalidUpdate('Child repository operation requires an exact scoped target')
-   names=([target] if kind=='search' and search_version==1 and target else catalog(s,session)) if kind in ('list','search') else None
+   if kind in ('list','search'):
+    names=offered_catalog if offered_catalog is not None else catalog(s,session)
+    if kind=='search' and search_version==1 and target:names=[target]
    op.update(kernel=budget,task_budget_kernel=require(s,session,cost),started_at=time.time())
    op['orchestration']=admit(s,session,'repository',op['id'],cost,paths=target.split('\n') if target else [],resource=hardware)
    digest=sha('repository-op-v1:'+canonical(op))

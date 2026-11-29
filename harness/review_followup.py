@@ -9,6 +9,7 @@ from paging import Budget
 from protocol import arr, obj
 import orchestration as machine
 import repository_tools as repo
+from review_source_receipts import review_catalog
 
 
 SYSTEM = ('Choose narrowly scoped additional source excerpts needed to trace the user’s requested '
@@ -76,7 +77,7 @@ def check(s, sid, p):
     if (p.get('reasoning') or {}).get('preference', 'adaptive') not in ('adaptive', 'off'):
         raise InvalidUpdate('Architecture evidence selection requires bounded reasoning')
     check_workspace_handoff(s, sid, p)
-    catalog = set(repo.catalog(s, sid))
+    catalog = set(review_catalog(s, sid, p))
     if not p['readable_files'] or not set(p['readable_files']) <= catalog:
         raise InvalidUpdate('Architecture read candidates differ from the scoped catalog')
 
@@ -178,7 +179,7 @@ def expand(s, sid, p, data, root, provider, real):
         from auto_review import CODE
         from chat_runtime import excerpts
         from review_context import context_budget
-        paths = [path for path in repo.catalog(s, sid) if Path(path).suffix in CODE]
+        paths = [path for path in review_catalog(s, sid, p) if Path(path).suffix in CODE]
         paths, hints = planning_candidates(p, paths, data['graph'])
         if not paths:
             return {}, None

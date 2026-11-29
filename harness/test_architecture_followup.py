@@ -17,6 +17,68 @@ from vscode_bridge import handle
 
 
 class EvidenceFocusTests(unittest.TestCase):
+    def test_mapped_candidate_ranking_uses_subject_structure_and_scope(self):
+        import review_context as context
+        body = {
+            'ui/App.ts': 'import { redshift } from "../physics/core";',
+            'ui/pages.ts': 'import { redshift } from "../physics/core";',
+            'server/run.ts': 'import { redshift } from "../physics/core";',
+            'physics/core.ts': '// Spectroscopy routines shared by the UI and service.',
+            'physics/unused.ts': '// Spectroscopy helper.',
+            'e2e/spectroscopy.test.ts': '// Spectroscopy application tests.',
+        }
+        graph = {'module_dependencies': [
+            {'source': path, 'specifier': '../physics/core', 'target': None}
+            for path in ('ui/App.ts', 'ui/pages.ts', 'server/run.ts')]}
+        prompt = 'Thanks for the offer. Can you review the app code base? It does spectroscopy.'
+        profile = context.MappedFocus(prompt)
+        profile.observe(body, graph)
+        # The planner's final eligible universe can shrink after mapping.
+        allowed = set(body) - {'physics/unused.ts'}
+        selected = context.mapped_source_order(allowed, profile, prompt)
+        self.assertEqual(selected[:3], ['physics/core.ts', 'ui/App.ts', 'server/run.ts'])
+        self.assertEqual(set(selected), allowed)
+        self.assertNotIn('ui/App.ts', profile.weights(allowed, profile.incoming(allowed)))
+        for anonymous in ('Review the codebase', 'Thanks for the offer. Can you review the app?'):
+            self.assertEqual(context.mapped_focus_weights(anonymous, body, graph), {})
+            general = context.MappedFocus(anonymous)
+            general.observe(body, graph)
+            broad = context.mapped_source_order(allowed, general, anonymous)
+            self.assertEqual(set(broad[:3]), set(selected[:3]))
+
+    def test_named_sources_stay_ahead_of_generic_breadth_and_match_whole_paths(self):
+        import review_context as context
+        sources = {'App.py': '', 'web/notapp.py': '', 'private/notapp.py': '', 'engine/core.py': ''}
+        prompt = 'Review only web/notapp.py.'
+        profile = context.MappedFocus(prompt)
+        profile.observe(sources, {})
+        self.assertEqual(profile.named, {'web/notapp.py'})
+        self.assertEqual(context.mapped_source_order(sources, profile, prompt)[0], 'web/notapp.py')
+
+    def test_python_resolved_calls_break_a_tie_without_promoting_unrelated_utilities(self):
+        import review_context as context
+        bodies = {'a.py': '# Interpolation', 'b.py': '# Interpolation', 'main.py': '', 'helper.py': ''}
+        graph = {'nodes': [{'id': 'b', 'path': 'b.py', 'name': 'calculate'},
+                           {'id': 'h', 'path': 'helper.py', 'name': 'log'}],
+                 'calls': [{'path': 'main.py', 'target': 'b'}, {'path': 'a.py', 'target': 'h'}]}
+        weights = context.mapped_focus_weights('Review interpolation.', bodies, graph)
+        self.assertEqual(set(weights), {'a.py', 'b.py'})
+        self.assertGreater(weights['b.py'], weights['a.py'])
+
+    def test_mapped_focus_cache_is_partition_local_and_sensitive_to_source_changes(self):
+        import review_context as context
+        sources = {'one.py': '# Spectroscopy calculations.', 'two.py': '# Data display.'}
+        graph = context.indexed_partition({'sources': sources, 'graph': {'nodes': [], 'calls': []}})['graph']
+        prompt = 'Review the spectroscopy code.'
+        weights = context.mapped_focus_weights(prompt, sources, graph)
+        self.assertEqual(set(weights), {'one.py'})
+        weights.clear()
+        with patch.object(context.MappedFocus, 'observe', side_effect=AssertionError('recomputed identical ranking')):
+            self.assertEqual(set(context.mapped_focus_weights(prompt, sources, graph)), {'one.py'})
+        self.assertEqual(context.mapped_focus_weights(prompt, {'two.py': sources['two.py']}, graph), {})
+        sources['one.py'] = '# Display settings.'
+        self.assertEqual(context.mapped_focus_weights(prompt, sources, graph), {})
+
     def test_qualified_symbols_select_the_relevant_source_excerpt(self):
         from review_context import ordered_sources
 

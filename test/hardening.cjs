@@ -15,7 +15,7 @@ const inputValues=[],openedDocuments=[];
 const repoAllocation={source_bytes:1024000000};
 let userAllocation,provider,panel,holdDashboard=false,pendingDashboard,bridgeCount=0,dashboardSpawns=0,requestSpawns=0;
 let nativeRequest,nativeStatus,nativeConfigureModels,architectureDispatch,fixtureCatalog,allowModelSave=false,warningChoice;
-const nativeProvider={install(_vscode,_context,deps){
+const nativeProvider={mappingCoverageText:require('../native_provider').mappingCoverageText,install(_vscode,_context,deps){
  nativeRequest=deps.request;
  nativeStatus=deps.onStatus;
  nativeConfigureModels=deps.configureModels;
@@ -38,6 +38,13 @@ function spawn(exe,args,options){
   const finish=()=>{if(req.op==='auto_new')state={...state,contract:{contract_hash:'fixture-contract',contract:{constraints:{auto_review:true}}},calibration:{binding:{hash:'fixture-calibration'}},session:'new-review',auto:{pending_files:0,mapped_files:2,source_files:2}};
    const data=req.op==='orchestrate'?{flow_id:'fixture-flow',state:'DONE',data:{state,route:{tier:'low',model:tierModels.low},result:{invocation_id:'fixture',admission:{admitted:true},accepted_output:{answer:'Fixture answer',remaining:[]}},coverage:{mapped_files:2,source_files:2},source_files:['a.py']}}:req.op==='models'?fixtureCatalog||{models:Object.values(tierModels).map(name=>({name,eligible:true})),suggested_tiers:tierModels}:req.op==='chat_answer'?{state,route:{tier:'low',model:tierModels.low,reason:'focused request'},result:{invocation_id:'fixture-invocation',admission:{admitted:true},accepted_output:{answer:'Fixture answer',remaining:[]}},coverage:{mapped_files:2,source_files:2},source_files:['a.py']}:req.op==='calibration_list'?{binding:{hash:'fixture',profiles:[]},profiles:[]}:req.op==='dashboard'?{hardware:{available:false,temperatures:{cpu:{available:true,maximum_celsius:42.12},gpu:{available:true,maximum_celsius:40.82}}},runs:[],invocations:{},actions:[]}:state;
    let response=req.op==='architecture'&&architectureDispatch?architectureDispatch(req):data;
+   if(req.op==='orchestrate'&&req.prompt==='Review bounded mapping coverage.'){
+    data.mapping_exclusions={mapped_files:740,source_files:741,count:1,reason:'file_exceeds_page_cap',
+     files:[{path:'playwright-report/index.html',bytes:672134,limit_bytes:524288}]};
+    data.data.result.invocation_id='d'.repeat(32);
+    data.data.report_markdown='Bounded report';
+    data.data.coverage.evidence={excerpt_files:['a.py'],child_reports:1};
+   }
    if(req.op==='state'&&req.review_prompt===documentPrompt)response={request_notice:documentNotice};
    child.stdout.emit('data',Buffer.from(JSON.stringify({ok:true,data:response})+'\n'));if(requestStreaming)child.stderr.emit('data',Buffer.from('SUTRA_BRIDGE_REQUEST_END\n'));if(!streaming&&!requestStreaming)child.emit('close',0,null);};
   if(req.op==='dashboard'&&holdDashboard)pendingDashboard=finish;else queueMicrotask(finish);
@@ -227,6 +234,11 @@ const subscriptions=[];
  const chatCalls=requests.slice(beforeChat);assert(chatCalls.some(r=>r.op==='orchestrate'&&r.event==='start_review'));
  const chatRequest=chatCalls.find(r=>r.op==='orchestrate');assert.deepEqual(chatRequest.models,tierModels);assert.equal(chatRequest.prompt,'Explain start.');assert(!('history' in chatRequest));assert(!chatCalls.some(r=>r.op==='auto_new'));
  assert.equal(requestThinking.get(chatRequest),'adaptive','Auto cannot inherit the reasoning of the routed model tier');
+ await native({prompt:'Review bounded mapping coverage.'},{},capture,token);
+ const details=provider.provideTextDocumentContent(uri('karma-preview:/review/'+'d'.repeat(32)+'/Review.md'));
+ const coverageText=rendered.find(text=>text.includes('Sutra mapped 740 of 741'));
+ assert(coverageText?.includes('source excerpts from 1 file.'));
+ assert(details.includes('playwright-report/index.html')&&details.includes('740 of 741 source files'));
  const beforeFixedChat=requests.length;
  await native({command:'low',prompt:'Explain the start function.'},{},stream,token);
  const fixedChat=requests.slice(beforeFixedChat).find(r=>r.op==='orchestrate');

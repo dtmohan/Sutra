@@ -133,7 +133,14 @@ class ReviewSliceTests(unittest.TestCase):
         self.assertEqual(machine.events(self.s, pending['flow_id'])[-1]['kind'], 'MODEL_SLICE_DEFERRED')
         self.assertEqual(self.role_rows(sid, 'chat_reviewer'), [])
         self.assertEqual(self.s.db.execute('SELECT COUNT(*) FROM invocations i LEFT JOIN invocation_receipts r ON r.invocation_id=i.id WHERE r.id IS NULL').fetchone()[0], 0)
-        done = self.until('DONE', pending)
+        self.reload()
+        with patch('invocation_timing.require_headroom', side_effect=defer):
+            paused = self.step(pending)
+        self.assertEqual(paused['state'], 'PAUSED')
+        self.assertEqual(paused['stop']['resume_phase'], 'SYNTHESIS')
+        self.assertEqual(paused['stop']['status'], 'model_preparation_timeout')
+        self.assertEqual(self.role_rows(sid, 'chat_reviewer'), [])
+        done = self.until('DONE', self.step(paused, event='resume'))
         self.assertTrue(done['data']['result']['admission']['admitted'])
 
     def test_new_explicit_on_overrides_saved_adaptive_output_repair_after_boundary(self):

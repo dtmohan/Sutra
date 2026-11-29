@@ -76,6 +76,30 @@ def _preparation(s, node, purpose):
     raise InvalidUpdate('Source receipt execution lineage contains a cycle')
 
 
+def review_catalog(s, sid, packet):
+    """While summarizing a partial map, offer only its receipt-backed candidates."""
+    from repository_tools import catalog
+    names = catalog(s, sid)
+    owner = machine.node(s, packet['snapshot_owner'])
+    flow_id = owner.get('flow_id')
+    if not flow_id or not s.db.execute("""SELECT 1 FROM orchestration_events WHERE node_id=?
+            AND json_type(record_json,'$.data.mapping_exclusions')='object' LIMIT 1""",
+            (flow_id,)).fetchone():
+        return names
+    # A partial map's sample of excluded filenames is for display. Its exact
+    # eligible set came from mapped_candidates and was committed before the
+    # writer/architect call. Resolve the original preparation even on replay.
+    for event in reversed(machine.events(s, owner['id'])):
+        proof = event['data']
+        if (event['kind'] == _PREPARED and proof.get('purpose') == 'workspace_synthesis'
+                and proof.get('receipts') == packet['snapshot_receipts']
+                and proof.get('owner') == owner['id'] and proof.get('workspace') == packet['workspace']
+                and proof.get('binding') == owner['binding'] and owner['session'] == sid):
+            eligible = set(proof['candidates'])
+            return [name for name in names if name in eligible]
+    raise InvalidUpdate('Partial review source preparation is unavailable')
+
+
 def acquire(s, meta, workspace, root, request, candidates, *, real,
             before_read=None, purpose='workspace_synthesis', cached_only=False):
     """Select and read new evidence, or re-verify an exact prior preparation.
@@ -104,7 +128,14 @@ def acquire(s, meta, workspace, root, request, candidates, *, real,
             machine.allowed(machine.gates(s, owner, {}))
         preparation = _preparation(s, node, purpose)
         if preparation and all(preparation.get(k) == v for k, v in identity.items() if k != 'owner'):
-            if preparation['candidates'] == candidates:
+            # A workspace retry can rank the same eligible files differently
+            # after a selector upgrade. The paid selection and its order remain
+            # committed in the original page plan. Branch order is contractual.
+            same_candidates = preparation['candidates'] == candidates
+            if purpose == 'workspace_synthesis':
+                same_candidates = (len(preparation['candidates']) == len(candidates)
+                                   and set(preparation['candidates']) == set(candidates))
+            if same_candidates:
                 plan = preparation['page_plan']
                 selected = plan['selected']
                 if (not selected or len(set(selected)) != len(selected) or

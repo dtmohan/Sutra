@@ -6,7 +6,7 @@ import orchestration as m
 from memory_layer import PageFault, fault_details, observe_fault
 from review_budget import BudgetStop
 from review_targets import (
-    DOCUMENT_TEXT_REQUIRED, document_file_target, document_input_notice, document_text, has_document_text,
+    DOCUMENT_TEXT_REQUIRED, document_file_target, document_input_notice, document_text, greeting_salutation, has_document_text,
     may_use_retained_document, refers_to_previous_review_target, refers_to_retained_document,
 )
 from evidence_admission import (browser_entry, browser_feedback_goal, browser_feedback_intent, browser_goal_matches,
@@ -18,16 +18,16 @@ from evidence_admission import (browser_entry, browser_feedback_goal, browser_fe
 def standalone_greeting(req, prompt):
     """The Auto chat shortcut is an exact match, never an intent guess."""
     if req.get('local_greeting') is not True:
-        return False
-    if (req.get('tier') != 'auto' or req.get('think_for_turn') or len(prompt)>1800
-            or not re.fullmatch(r'(?:hello(?: there)?|hi(?: there)?|hey)[.!?]*', prompt.strip(' \t\r\n'), re.I | re.ASCII)):
+        return None
+    salutation = greeting_salutation(prompt)
+    if req.get('tier') != 'auto' or req.get('think_for_turn') or not salutation:
         raise InvalidUpdate('Local greeting is only available for a standalone Sutra Auto greeting')
-    return True
+    return salutation
 
 
-def finish_greeting(s, flow, *, resumed=False):
+def finish_greeting(s, flow, salutation, *, resumed=False):
     move(s, flow['id'], 'DONE', 'LOCAL_GREETING',
-         local_greeting={'answer': 'Hello! How can I help?', 'resumed': resumed,
+         local_greeting={'answer': salutation+' How can I help?', 'resumed': resumed,
                          'parent': flow.get('conversation_parent')}, workflow_stop=None)
     return response(s, flow['id'])
 
@@ -405,6 +405,8 @@ def response(s,fid,*,_runner_poll=False,**extra):
     n,data=info(s,fid);history=m.events(s,fid)
     if 'report_sections' in data:
         extra.setdefault('report_sections', data['report_sections'])
+    if data.get('mapping_exclusions'):
+        extra.setdefault('mapping_exclusions', data['mapping_exclusions'])
     if m.state(s,fid)=='NEED_PERMISSION':
         extra.setdefault('bound_task',data.get('permission_binding'))
     if m.state(s,fid)=='NEED_TOOL_APPROVAL':
@@ -657,6 +659,40 @@ def permission(s,sid,requested):
             **({'test_paths': test_paths} if test_paths else {}),
             'read_scope':roots,'goal':s.snapshot(sid)['goal']} if needed else None
 
+def defer_model_slice(s, meta, root, fid, phase, owner, data, exc):
+    """Give an unstarted call one fresh bridge while its evidence and work stay the same."""
+    from invocation_timing import BRIDGE_HEADROOM
+    repair = getattr(exc, 'child_repair', {})
+    charge = s.db.execute('SELECT id FROM orchestration_charges WHERE node_id=? ORDER BY rowid DESC LIMIT 1',
+                          (owner,)).fetchone()
+    pending = {'phase': phase, 'owner': owner, 'intent': getattr(exc, 'intent_hash', None),
+               'role': getattr(exc, 'role', None), 'model': getattr(exc, 'model', None),
+               'slice': repair.get('child_slice'), 'remaining_attempts': repair.get('remaining_attempts'),
+               'charge_head': charge[0] if charge else None}
+    phase_name = {'CHILDREN': 'child review', 'SYNTHESIS': 'report synthesis', 'CODING': 'coding'}[phase]
+    details = {'model_slice_deferral': pending}
+    if phase == 'CHILDREN':
+        details['last_child'] = owner
+    if data.get('model_slice_deferral') == pending:
+        window = int(exc.available)
+        reason = (f'The same {phase_name} call could not start in two execution windows. '
+                  f'After preparation, {window} seconds remained. The call needed {exc.seconds} seconds '
+                  f'plus {BRIDGE_HEADROOM} seconds to finish recording its result. '
+                  'No model call was dispatched on either attempt.')
+        stop = {'status': 'model_preparation_timeout', 'error': reason, 'resume_phase': phase,
+                'available_seconds': window, 'required_seconds': exc.seconds,
+                'headroom_seconds': BRIDGE_HEADROOM, 'automatic_retry': False}
+        if pending['slice']:
+            stop.update(branch_id=owner, slice_ordinal=pending['slice']['ordinal'])
+        move(s, fid, 'PAUSED', 'MODEL_PREPARATION_STOPPED', workflow_stop=stop, **details)
+        save(root, meta)
+        return response(s, fid)
+    move(s, fid, phase, 'MODEL_SLICE_DEFERRED', **details)
+    save(root, meta)
+    return response(s, fid, progress=f'Continuing the saved {phase_name} in a fresh execution slice.',
+                    claim_review_usage=workflow_usage(s, fid))
+
+
 def budget_pause(s, meta, root, req, fid, phase, stop, kind='CONTEXT_STOPPED', **details):
     """Record the failed gate, then consider a separately admitted reserve draw."""
     move(s, fid, 'PAUSED', kind, workflow_stop=stop, **details)
@@ -694,11 +730,11 @@ def handle(s,meta,workspace,root,req,providers=None):
     from task_continuation import attach, check_request, stop
     if req.get('event') == 'runner_stop':
         return stop(s, root, workspace, req)
-    check_request(s, req)
+    before_step = check_request(s, req)
     import review_upgrade as upgrade
     with upgrade.use(s, upgrade.recorded(s, req.get('flow_id'))):
         result = _handle_chat(s, meta, workspace, root, req, providers)
-        return attach(s, root, req, result)
+        return attach(s, root, req, result, before_step)
 
 
 def _handle_chat(s,meta,workspace,root,req,providers=None):
@@ -1276,12 +1312,12 @@ def _handle(s,meta,workspace,root,req,providers=None):
         axis=chat_axis(workspace,chat)
         if event=='start' and req.get('parent'):
             session_for(s,{'prompt':prompt,'parent':req['parent']},axis=axis)
-        if event=='start' and standalone_greeting(req, prompt):
+        if event=='start' and (salutation := standalone_greeting(req, prompt)):
             with s.db:
                 greeting=m.create(s,'flow',objective=prompt,workspace=str(workspace),prompt=prompt,
                                   conversation_parent=req.get('parent'),chat_key=chat,local_greeting=True)
                 m.transition(s,greeting['id'],'CLASSIFYING','REQUEST')
-                return finish_greeting(s, greeting)
+                return finish_greeting(s, greeting, salutation)
         retained=retained_chat_document(s,workspace,chat,req.get('parent'),prompt) if event=='start' else None
         notice=None if retained else (document_input_notice(prompt) if event=='start' else document_workspace_notice(prompt))
         if not retained and not notice and event=='start':
@@ -1391,12 +1427,12 @@ def _handle(s,meta,workspace,root,req,providers=None):
     f,d=info(s,fid);phase=m.state(s,fid);prompt=f['prompt']
     if event=='browser_grant' and (phase!='NEED_TOOL_APPROVAL' or not d.get('browser_proposal')):
         raise InvalidUpdate('There is no browser plan awaiting this approval')
-    if event=='resume' and standalone_greeting(req, prompt):
+    if event=='resume' and (salutation := standalone_greeting(req, prompt)):
         stop=d.get('workflow_stop') or {}
         if (phase!='PAUSED' or stop.get('status')!='provider_wait' or stop.get('resume_phase')!='CLASSIFYING'
                 or d.get('document_evidence')):
             raise InvalidUpdate('Local greeting resume requires a saved conversation provider wait')
-        return finish_greeting(s, f, resumed=True)
+        return finish_greeting(s, f, salutation, resumed=True)
     if event == 'continuation_probe' or event == 'resume' and 'continuation_fingerprint' in req:
         from task_continuation import describe, probe
         current = response(s, fid, _runner_poll=True)
@@ -1468,7 +1504,8 @@ def _handle(s,meta,workspace,root,req,providers=None):
                 raise InvalidUpdate('The saved review is no longer eligible for this upgrade')
             with upgrade.use(s, stamp):
                 upgrade.confirm(s, stamp, d, closed=bool(stamp.get('active_previous')))
-                move(s, fid, 'PAUSED', 'REVIEW_POLICY_UPGRADED', review_policy_upgrade=stamp)
+                move(s, fid, 'MAPPING' if stamp.get('mapping_cursor') else 'PAUSED',
+                     'REVIEW_POLICY_UPGRADED', review_policy_upgrade=stamp)
                 return response(s, fid, progress='Saved review verified under the current runtime. Existing spending remains charged.')
         correction = None
         if incompatibility['kind'] == 'source_scope_correction':
@@ -1551,7 +1588,8 @@ def _handle(s,meta,workspace,root,req,providers=None):
         if event!='resume':raise InvalidUpdate('Workflow paused. Choose Resume or Discard; allocations remain unchanged.')
         saved_phase_stops = ('RESOURCE_STOPPED', 'ROUTING_STOPPED', 'MEMORY_STOPPED',
                              'CLAIM_REVIEW_STOPPED', 'REPORT_SECTION_STOPPED', 'REVIEWER_UNAVAILABLE',
-                             'BRIDGE_INTERRUPTED', 'DOCUMENT_STAGE_STOPPED', 'CHILD_SLICE_STOPPED', 'CHILD_REVIEW_STOPPED')
+                             'BRIDGE_INTERRUPTED', 'DOCUMENT_STAGE_STOPPED', 'CHILD_SLICE_STOPPED', 'CHILD_REVIEW_STOPPED',
+                             'RUNNER_STALLED', 'MODEL_PREPARATION_STOPPED')
         stopped = [e for e in m.events(s, fid)
                    if e['kind'] in (*saved_phase_stops, 'MAPPING_STOPPED', 'CONTEXT_STOPPED')]
         if not stopped:raise InvalidUpdate('Paused workflow requires inspection before recovery')
@@ -1883,7 +1921,12 @@ def _handle(s,meta,workspace,root,req,providers=None):
         return response(s,fid)
     if phase=='MAPPING':
         import auto_review as auto
-        with m.scope(parent['id']):out=auto.step(s,meta,workspace,root,{'explain':False},provider=provider('mapping'))
+        read_grant=d.get('permission') or {}
+        whole_workspace=(d.get('source_roots')==['.'] and read_grant.get('operation')=='read'
+                         and not read_grant.get('paths') and read_grant.get('scope') in (None,'workspace'))
+        with m.scope(parent['id']):
+            out=auto.step(s,meta,workspace,root,{'explain':False,'allow_oversized_omissions':whole_workspace},
+                          provider=provider('mapping'))
         save(root,meta)
         status=out['auto']['status'] if 'auto' in out else out.get('status')
         if status=='resource_wait' and out.get('auto',out).get('resource_stop'):
@@ -1893,10 +1936,25 @@ def _handle(s,meta,workspace,root,req,providers=None):
             move(s,fid,'WORKSPACE','SOURCE_MAPPED')
             move(s,fid,'BRANCHING','PLAN_CHILDREN')
         elif status=='bounded_source_pass':
+            if exclusions:=out.get('mapping_exclusions'):
+                move(s,fid,'WORKSPACE','SOURCE_BREADTH_DEFERRED',mapping_exclusions=exclusions)
+                move(s,fid,'BRANCHING','PLAN_CHILDREN')
+                return response(s,fid,progress=(f"Mapped {exclusions['mapped_files']} of {exclusions['source_files']} "
+                                "source files. Continuing the review with partial coverage."),mapping=out)
             move(s,fid,'WORKSPACE','SOURCE_BREADTH_DEFERRED')
             move(s,fid,'BRANCHING','PLAN_BOUNDED_SYNTHESIS')
             move(s,fid,'SYNTHESIS','PAGING_BEFORE_INCREASE',children=[],signals={'policy':'bounded-source-pages','pending_files':out['auto']['pending_files']})
-        elif status not in ('ready','page_rejected'):
+        elif status in ('ready','page_rejected'):
+            checkpoint=out.get('page_progress')
+            if checkpoint and checkpoint!=d.get('mapping_checkpoint'):
+                kind='SOURCE_PAGE_MAPPED' if status=='ready' else 'SOURCE_PAGE_REJECTED'
+                move(s,fid,'MAPPING',kind,mapping_checkpoint=checkpoint)
+                detail=out['auto']
+                progress=f"Mapped {detail['mapped_files']} of {detail['source_files']} source files."
+                if status=='page_rejected':
+                    progress+=f" Could not map {checkpoint['path']}. Continuing with the remaining files."
+                return response(s,fid,progress=progress,mapping=out)
+        else:
             detail=out.get('auto',out);failures=detail.get('failures') or {}
             stop={'status':status,'error':detail.get('error'),'failure_count':len(failures),
                   'failures':[{'path':p,'error':str(e)[:500]} for p,e in sorted(failures.items())[:5]],
@@ -1927,11 +1985,8 @@ def _handle(s,meta,workspace,root,req,providers=None):
                 mode = retry['tier']
             try:
                 out=run(s,meta,workspace,root,child,models,mode,provider('subagent'))
-            except BridgeStepRequired:
-                move(s, fid, 'CHILDREN', 'MODEL_SLICE_DEFERRED', last_child=child)
-                save(root, meta)
-                return response(s, fid, progress='Continuing the saved child review in a fresh execution slice.',
-                                claim_review_usage=workflow_usage(s, fid))
+            except BridgeStepRequired as exc:
+                return defer_model_slice(s, meta, root, fid, phase, child, d, exc)
             latest = {'last_child': child, 'last_model': out['route']['model']}
             if m.state(s, child) in ('QUARANTINED', 'CANCELLED'):
                 return child_rejection(s, fid, child)
@@ -2038,13 +2093,8 @@ def _handle(s,meta,workspace,root,req,providers=None):
                                                        provider=provider('synthesis'))
                     else:
                         out = answer(s,meta,workspace,root,request,provider=provider('synthesis'))
-        except BridgeStepRequired:
-            # No model dispatch or charge occurred. Keep the same saved work
-            # and let the next bridge step admit a complete bounded slice.
-            move(s, fid, phase, 'MODEL_SLICE_DEFERRED')
-            save(root, meta)
-            return response(s, fid, progress='Continuing the saved review in a fresh execution slice.',
-                            claim_review_usage=workflow_usage(s, fid))
+        except BridgeStepRequired as exc:
+            return defer_model_slice(s, meta, root, fid, phase, request['orchestration_parent'], d, exc)
         except (StaticSourceChanged, FollowupSourceChanged) as exc:
             if (not claim_retry and not d.get('section_plan')
                     and (d.get('parent_generation') or {}).get('reason') != 'compact_output'):

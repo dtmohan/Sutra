@@ -116,6 +116,20 @@ def references(paths):
     return ' · '.join(code(p) for p in paths)
 
 
+def citation_scope(cited_paths, available_paths, *, focus_paths=()):
+    """Describe the location of published evidence, independently of claim verdicts."""
+    cited, available = set(cited_paths), set(available_paths)
+    notes = []
+    if len(cited) == 1 and len(available) > 1 and cited <= available:
+        notes.append(f'The report cites only {references(sorted(cited))}. '
+                     f'The review selected evidence from {len(available)} files.')
+    missing = sorted(set(focus_paths) - cited)
+    if missing:
+        notes.append('The selected implementation in ' + references(missing)
+                     + ' has no citation in the published findings.')
+    return ' '.join(notes)
+
+
 def markdown(proposal):
     r = proposal.get('report')
     if not r: return proposal.get('answer') or proposal.get('summary', '')

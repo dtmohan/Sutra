@@ -112,6 +112,12 @@ class SharedReviewResumeTests(unittest.TestCase):
     def test_legacy_shared_review_resumes_with_its_original_reviewer_reserve(self):
         self.check_resume_across_providers(4)
 
+    def test_saved_v5_outline_replays_after_evidence_selection_upgrade(self):
+        self.check_resume_across_providers(5)
+
+    def test_saved_v6_report_replays_its_original_evidence_and_prompt(self):
+        self.check_resume_across_providers(6)
+
     def check_resume_across_providers(self, version):
         models = dict(fixture.MODELS, high='sutra:remote/fixture')
         calls = []
@@ -141,7 +147,7 @@ class SharedReviewResumeTests(unittest.TestCase):
             return check_stage(store, session, role, packet, model=model)
 
         planner = (patch.object(section_synthesis, 'make_prose_plan', side_effect=legacy_plan)
-                   if version == 4 else nullcontext())
+                   if version != section_synthesis.SHARED_PROSE_VERSION else nullcontext())
         with planner, patch('api_runtime.provider_for', side_effect=provider_for), \
                 patch('provider_resources.require_resources', return_value={}), \
                 patch('provider_resources.recover', return_value=None), \

@@ -3,8 +3,8 @@ from context_manager import ContextBudgetExceeded, InvalidUpdate, canonical, sha
 from reasoning_policy import capabilities, ladder, make, validate as validate_reasoning
 
 
-VERSION = 5
-VERSIONS = (4, VERSION)
+VERSION = 7
+VERSIONS = (4, 5, 6, VERSION)
 ROLES = ('section_writer', 'section_reviewer')
 FULL_OUTPUT = 4096
 SECTION_OUTPUT = 2048
@@ -34,7 +34,7 @@ def native_tokens(role, mode, output):
 
 
 def _reviewer_limit(mode, version, capability, native):
-    if version == VERSION and not native and False not in capability['values']:
+    if version >= 5 and not native and False not in capability['values']:
         return REVIEW_OUTPUT_WITH_REASONING
     return REVIEW_OUTPUT if mode == 'full' else 256
 
@@ -64,7 +64,7 @@ def _stage(budget, role, model, payload, cap):
         raise InvalidUpdate('Invalid shared review stage or output allocation')
     native = supports_native_section_reasoning(budget, model)
     if role == 'section_reviewer':
-        limit = _reviewer_limit(mode, version, cap, native) if version == VERSION else REVIEW_OUTPUT
+        limit = _reviewer_limit(mode, version, cap, native) if version >= 5 else REVIEW_OUTPUT
     else:
         limit = FULL_OUTPUT if mode == 'full' else SECTION_OUTPUT
     minimum = REVIEW_OUTPUT_WITH_REASONING if limit == REVIEW_OUTPUT_WITH_REASONING else 1

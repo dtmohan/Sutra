@@ -851,9 +851,9 @@ class InvocationGateway:
                     memory = dict(self.provider.memory_plan, context_tokens=context, hardware=resource)
                     self.provider.memory_plan = memory
                     resource = dict(resource, runtime_memory=memory)
-            from invocation_timing import plan as timing_plan, require_headroom
+            from invocation_timing import plan as timing_plan, check_dispatch_window
             timing = timing_plan(self.provider, role, payload, ledger=ledger, run_id=self.run_id)
-            require_headroom(timing)
+            check_dispatch_window(timing, self.provider, role, system, payload, schema, packet=packet)
             envelope = ledger.register(self.run_id, call_id, role, payload, system, schema, delivery_id, name, charge,
                 budget=vars(self.provider.budget).copy(),resource=resource,model_identity=identity,model_interface=interface,
                 context_measurement=measurement, transport_timing=timing)

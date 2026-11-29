@@ -231,6 +231,7 @@ def subset(child,parent):
         if type(child[key]) is not bool or child[key] and not parent[key]:raise InvalidUpdate('Child cannot grant '+key)
 
 def fork(s,nid,proposals,signals,context):
+    from review_upgrade import branch_binding
     if not proposals:raise InvalidUpdate('Empty branch proposal')
     with s.db:
         s.db.execute('BEGIN IMMEDIATE');parent=checked(s,nid)
@@ -250,10 +251,11 @@ def fork(s,nid,proposals,signals,context):
                 cost[key]+=value
         frames=gates(s,nid,cost);allowed(frames)
         children=[]
+        child_binding=branch_binding(s,parent)
         for p in proposals:
             child_context=copy.deepcopy(context)
             if 'versions' in child_context:child_context['versions']={name:context['versions'][name] for name in p['files']}
-            children.append(create(s,'branch',parent['session'],nid,binding=parent['binding'],
+            children.append(create(s,'branch',parent['session'],nid,binding=child_binding,
                 goal=parent['goal'],objective=p['objective'],permissions=p['permissions'],limits=p['limits'],
                 context=child_context,context_hash=sha(canonical(child_context)),files=p['files'],
                 roles=p.get('roles',['subagent']),slice_protocol=SLICE_PROTOCOL))
@@ -495,6 +497,7 @@ def fork_children(s, nid):
 
 def replace_child(s, parent_id, previous, retry_route):
     """Use only the rejected branch's unspent share for one new branch."""
+    from review_upgrade import branch_binding
     with s.db:
         s.db.execute('BEGIN IMMEDIATE')
         parent = checked(s, parent_id)
@@ -507,7 +510,7 @@ def replace_child(s, parent_id, previous, retry_route):
             raise InvalidUpdate('The rejected child is no longer in this fork')
         old = node(s, previous)
         if (state(s, parent_id) != 'WAITING_CHILDREN' or old['parent_id'] != parent_id
-                or old['binding'] != parent['binding'] or state(s, previous) != 'QUARANTINED'
+                or old['binding'] != branch_binding(s, parent) or state(s, previous) != 'QUARANTINED'
                 or not events(s, previous) or events(s, previous)[-1]['kind'] != 'CHILD_REJECTED'):
             raise InvalidUpdate('Only a rejected child can receive a fresh bounded replacement')
         slot = KarmaAdapter().counted_slots(1 if old.get('replacement_of') else 0, 1)

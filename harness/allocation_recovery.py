@@ -153,6 +153,7 @@ def _quantitative_child_increase(s, data, stop, frame):
 
 def quantitative_event_additions(s, node, event):
     """Replay only additions bound to the same immutable amendment receipt."""
+    from review_upgrade import quantitative_parent_binding
     data = event['data']; additions = data.get('additions')
     if (type(data.get('version')) is not int or data['version'] != 2
             or not isinstance(additions, dict) or not additions
@@ -166,7 +167,8 @@ def quantitative_event_additions(s, node, event):
     record = json.loads(row[0]); proposal = record['proposal']; child = proposal.get('child_allocation') or {}
     if (child.get('format') != 2 or child.get('additions') != additions or proposal['additions'] != additions
             or node['id'] not in (child.get('branch'), child.get('execution'))
-            or node['session'] != proposal['session'] or node['binding'] != proposal['binding']
+            or event.get('node_id') != node['id'] or node['session'] != proposal['session']
+            or (node['binding'] != proposal['binding'] and not quantitative_parent_binding(s, node, proposal))
             or proposal.get('proposal_id') != proposal_hash(proposal)
             or event.get('kernel') != child.get('kernel', {}).get(node['id'])):
         raise InvalidUpdate('Quantitative child allocation differs from its approved proposal')

@@ -14,6 +14,7 @@ CONTEXT_PROFILE_PREDECESSOR = '71f4db9dbce5d9152ab2800b402754b4b28cce34b871ac5b8
 REVIEWER_ADMISSION_PREDECESSOR = 'dbcab6c395d6849875185d46ee1ac1366ee6b2ca200a7f9260bf01c35e4ed9c5'
 REMOTE_CAPACITY_PREDECESSOR = 'c35efdc63a1a8b188c67af4e6384fc7463c0ed7c5df4dea7624e240f4f6f7091'  # 0.57.8
 SECTION_SYNTHESIS_PREDECESSOR = '414d200909aabe0c1b1debf9bea80649f15d2b247a6f0c745e96205839e105bb'  # 0.58.1
+MAPPING_PREDECESSOR = '11abe9a4b00bbc6446b9c2962a0836424063dbd96f80669b857a0dd4371d5933'  # 0.61.2
 SECTION_GATE_PREDECESSOR = '046ceb82feb422b203404bfc112da350df6c6814c54f1dfaf49c373b3ff195e3'  # 0.59.2
 # Released policies with the original writer and evidence receipts needed to
 # recover a closed output-limit result. Other upgrade paths do not use these.
@@ -35,7 +36,7 @@ def release_pair(s):
     return value == {'version': 1, 'previous': PREDECESSOR, 'current': s.logic_hash}
 
 
-def _scope(s, fid, data, predecessor=PREDECESSOR, *, target=None, require_join=True):
+def _binding_scope(s, fid, data, predecessor, target=None):
     import orchestration as machine
     root = data.get('root_node')
     if not root or (predecessor != s.logic_hash and not release_pair(s)):
@@ -58,19 +59,27 @@ def _scope(s, fid, data, predecessor=PREDECESSOR, *, target=None, require_join=T
             or owner['permissions'] != machine.permissions(s, sid)
             or owner['context'].get('request') != flow.get('prompt')):
         return None
-    joined = next((event for event in reversed(machine.events(s, root)) if event['kind'] == 'JOIN'), None)
-    if require_join:
-        if not joined or not data.get('child_results') or joined['data']['invocations'] != data['child_results']:
-            return None
-    elif joined or data.get('child_results') or data.get('children'):
-        return None
     parent = machine.node(s, owner['parent_id'])
     if parent.get('kind') != 'task' or parent.get('binding') != old:
         return None
     return {'version': 1, 'flow_id': fid, 'root': root, 'parent': parent['id'],
             'workspace': flow['workspace'], 'previous': old,
             'current': dict(current, logic_hash=target) if target else current,
-            'join_receipt': joined['receipt'] if joined else None}
+            'join_receipt': None}
+
+
+def _scope(s, fid, data, predecessor=PREDECESSOR, *, target=None, require_join=True):
+    import orchestration as machine
+    stamp = _binding_scope(s, fid, data, predecessor, target)
+    if not stamp:
+        return None
+    joined = next((event for event in reversed(machine.events(s, stamp['root'])) if event['kind'] == 'JOIN'), None)
+    if require_join:
+        if not joined or not data.get('child_results') or joined['data']['invocations'] != data['child_results']:
+            return None
+    elif joined or data.get('child_results') or data.get('children'):
+        return None
+    return dict(stamp, join_receipt=joined['receipt'] if joined else None)
 
 
 def parent_origin(s, fid, data, *, target=None):
@@ -439,9 +448,91 @@ def _remote_capacity_scope(s, fid, data, *, stop_receipt=None, source_receipt=No
     return result
 
 
+def _mapping_scope(s, fid, data, recorded_stamp=None):
+    """Recover the first paid map page left behind a 0.61.2 runner cursor."""
+    import orchestration as machine
+    from task_continuation import describe
+    stamp = _binding_scope(s, fid, data, MAPPING_PREDECESSOR)
+    if not stamp or data.get('permission') != {'operation': 'read', 'scope': 'workspace', 'paths': []}:
+        return None
+    history = machine.events(s, fid)
+    if recorded_stamp:
+        approved = next((e for e in history if e['kind'] == 'REVIEW_POLICY_UPGRADED'
+                         and e['data'].get('review_policy_upgrade') == recorded_stamp), None)
+        if not approved or approved['from'] != 'MAPPING' or approved['to'] != 'MAPPING' or approved['seq'] < 2:
+            return None
+        anchor = history[approved['seq'] - 2]
+    else:
+        anchor = history[-1]
+    if (anchor['kind'], anchor['from'], anchor['to']) != ('WORK_SELECTED', 'WORKSPACE', 'MAPPING'):
+        return None
+    owner = stamp['root']
+    sid = stamp['current']['session']
+    if not recorded_stamp and (machine.state(s, owner) != 'READY'
+            or s.db.execute('SELECT 1 FROM orchestration_nodes WHERE parent_id=? LIMIT 1', (owner,)).fetchone()
+            or s.db.execute('SELECT 1 FROM invocations WHERE session=? LIMIT 1', (sid,)).fetchone()):
+        return None
+    # Bind the old runner's ALLOW at the cursor returned twice by 0.61.2.
+    if recorded_stamp:
+        row = s.db.execute("SELECT seq,payload_json,previous_hash,event_hash FROM page_audit "
+                           "WHERE event='RUNNER_CONTINUATION_DECISION' AND seq=?",
+                           (recorded_stamp['mapping_runner_seq'],)).fetchone()
+    else:
+        row = s.db.execute("SELECT seq,payload_json,previous_hash,event_hash FROM page_audit "
+                           "WHERE event='RUNNER_CONTINUATION_DECISION' "
+                           "AND json_extract(payload_json,'$.flow_receipt')=? ORDER BY seq DESC LIMIT 1",
+                           (anchor['receipt'],)).fetchone()
+    if not row:
+        return None
+    seq, raw, previous, digest = row
+    permit = json.loads(raw)
+    expected = describe(dict(flow_id=fid, cursor=anchor['receipt'], state='MAPPING', binding=data['binding']))
+    if (sha(canonical([seq, 'RUNNER_CONTINUATION_DECISION', raw, previous])) != digest
+            or any(permit.get(key) != expected[key] for key in
+                   ('flow_id', 'cursor', 'binding', 'fingerprint', 'disposition', 'next_event', 'kernel'))
+            or permit.get('workspace') != stamp['workspace']
+            or permit.get('chat_key') != machine.node(s, fid).get('chat_key')):
+        return None
+    # Every use authorizes only the three immutable operations present at
+    # adoption. Read their indexed digests without deserializing graph bodies.
+    rows = s.db.execute("""SELECT o.record_json,o.digest,r.id FROM repository_receipts r
+        JOIN repository_ops o ON o.id=r.operation_id
+        WHERE r.session=? AND r.seq BETWEEN 1 AND 3 ORDER BY r.seq""", (sid,)).fetchall()
+    stages = [('catalog', stamp['parent']), ('catalog', owner), ('static_map', owner)]
+    if len(rows) != len(stages):
+        return None
+    operations = {}
+    for (raw_op, op_digest, rid), (kind, node_id) in zip(rows, stages):
+        op = json.loads(raw_op)
+        if (op_digest != sha('repository-op-v1:' + raw_op)
+                or op.get('kind') != kind or op.get('actor') != 'host_tool' or op.get('invocation_id') is not None
+                or op.get('logic_hash') != MAPPING_PREDECESSOR or op.get('contract_hash') != data['binding']['contract_hash']
+                or op.get('session') != sid or (op.get('orchestration') or {}).get('node_id') != node_id):
+            return None
+        operations[op_digest] = rid
+    handoff = dict(stamp, mapping_cursor=anchor['receipt'], mapping_runner_seq=seq,
+                   mapping_runner_digest=digest, mapping_operations=operations, mapping_page=rows[-1][2])
+    if recorded_stamp:
+        return handoff if handoff == recorded_stamp else None
+    from repository_tools import records
+    paid = records(s, sid)
+    if len(paid) != len(rows) or any(entry['result'].get('status') != 'ok' for entry in paid):
+        return None
+    execution = machine.events(s, owner)
+    if ([e['kind'] for e in execution] != ['EXECUTION_OPENED', 'DISPATCH', 'SETTLED', 'DISPATCH', 'SETTLED']
+            or execution[1]['at'] < permit['at']
+            or any(dispatch['data'].get('resource_id') != entry['operation']['id']
+                   or settled['data'].get('receipt') != entry['id']
+                   for dispatch, settled, entry in zip(execution[1::2], execution[2::2], paid[1:]))):
+        return None
+    return handoff
+
+
 def offer(s, fid, data):
     import orchestration as machine
     stop = data.get('workflow_stop') or {}
+    if machine.state(s, fid) == 'MAPPING':
+        return _mapping_scope(s, fid, data)
     if machine.state(s, fid) != 'PAUSED':
         return None
     if stop.get('status') == 'resource_wait':
@@ -480,7 +571,9 @@ def recorded(s, fid, data=None):
         return None
     import orchestration as machine
     predecessor = machine.node(s, fid).get('parent_synthesis_predecessor')
-    if stamp.get('context_stop_receipt') and not predecessor:
+    if stamp.get('mapping_cursor') and not predecessor:
+        expected = _mapping_scope(s, fid, data, stamp)
+    elif stamp.get('context_stop_receipt') and not predecessor:
         expected = _context_profile_scope(s, fid, data, stop_receipt=stamp['context_stop_receipt'])
     elif stamp.get('claim_wait_stop_receipt') and not predecessor:
         expected = _reviewer_admission_scope(s, fid, data, stop_receipt=stamp['claim_wait_stop_receipt'])
@@ -519,7 +612,7 @@ def conversation_policy(s, handoff):
     if not stamp:
         return None
     policy = stamp['previous']['logic_hash']
-    if not (stamp.get('context_stop_receipt') or stamp.get('claim_wait_stop_receipt') or stamp.get('remote_capacity_stop_receipt')
+    if not (stamp.get('mapping_cursor') or stamp.get('context_stop_receipt') or stamp.get('claim_wait_stop_receipt') or stamp.get('remote_capacity_stop_receipt')
             or stamp.get('section_output_receipt')
             or policy in PARENT_OUTPUT_LIMIT_PREDECESSORS):
         return None
@@ -546,8 +639,41 @@ def _owner(s, stamp, nid):
 
 def node_policy(s, node):
     stamp = _active(s, node['session'])
+    if stamp and stamp.get('mapping_cursor'):
+        return node['id'] in (stamp['root'], stamp['parent']) and node.get('binding') == stamp['previous']
     return bool(stamp and ((node.get('binding') == stamp['previous'] and _owner(s, stamp, node['id']))
                 or (node['id'] == stamp.get('active_root') and node.get('binding') == stamp.get('active_previous'))))
+
+
+def branch_binding(s, parent):
+    """Start new work under the policy that admitted the recovered root."""
+    stamp = _active(s, parent['session'])
+    if (stamp and stamp.get('mapping_cursor') and parent['id'] == stamp['root']
+            and parent['binding'] == stamp['previous']):
+        return stamp['current']
+    return parent['binding']
+
+
+def quantitative_parent_binding(s, parent, proposal):
+    """Replay a successor's grant on the immutable root of its confirmed mapping handoff."""
+    child = proposal.get('child_allocation') or {}
+    fid = proposal.get('flow_id')
+    if (parent.get('kind') != 'execution' or not fid or parent.get('flow_id') != fid
+            or child.get('execution') != parent['id'] or not child.get('branch')
+            or parent['session'] != proposal['session']):
+        return False
+    stamp = _active(s, parent['session'])
+    if stamp is None:
+        # Monitor and cold accounting replay also run outside a workflow step.
+        stamp = recorded(s, fid)
+    if (not stamp or not stamp.get('mapping_cursor') or stamp['flow_id'] != fid
+            or parent['id'] != stamp['root'] or parent.get('binding') != stamp['previous']
+            or proposal['binding'] != stamp['current']):
+        return False
+    import orchestration as machine
+    branch = machine.node(s, child['branch'])
+    return (branch['kind'] == 'branch' and branch['parent_id'] == parent['id']
+            and branch['session'] == parent['session'] and branch.get('binding') == stamp['current'])
 
 
 def result_policy(s, session, receipt, envelope):
@@ -557,7 +683,7 @@ def result_policy(s, session, receipt, envelope):
     if logic == s.logic_hash:
         return True
     stamp = _active(s, session)
-    if not stamp:
+    if not stamp or stamp.get('mapping_cursor'):
         return False
     owner = (envelope.get('orchestration') or {}).get('node_id')
     if (stamp.get('section_gate_stop_receipt') and logic == stamp['active_previous']['logic_hash']
@@ -580,6 +706,8 @@ def repository_policy(s, session, operation):
     if (not stamp or operation['logic_hash'] not in stamp.get('artifact_policies', [stamp['previous']['logic_hash']])
             or operation['kind'] not in REPOSITORY_KINDS):
         return False
+    if stamp.get('mapping_cursor'):
+        return sha('repository-op-v1:' + canonical(operation)) in stamp['mapping_operations']
     owner = (operation.get('orchestration') or {}).get('node_id')
     return _owner(s, stamp, owner) and (owner != stamp['parent'] or operation['kind'] == 'catalog')
 
@@ -600,6 +728,9 @@ def confirm(s, stamp, data, *, closed=False):
     if not s.audit_valid(deep=True) or not s.verify_invocations(sid):
         raise InvalidUpdate('Saved review audit or invocation history failed verification')
     repository_tools.records(s, sid)
+    if stamp.get('mapping_cursor'):
+        from static_analysis import load
+        load(s, sid, Path(stamp['workspace']), stamp['mapping_page'])
     if stamp.get('section_output_receipt'):
         from section_synthesis import make_plan, validate_plan
         plan = (data['section_plan'] if stamp.get('section_gate_stop_receipt') else
@@ -619,7 +750,7 @@ def confirm(s, stamp, data, *, closed=False):
     checkpoint = data.get('parent_checkpoint') or data.get('claim_review_retry')
     if checkpoint and checkpoint.get('candidate_id'):
         s.load_result(sid, checkpoint['candidate_id'])
-    if stamp.get('context_stop_receipt') or stamp.get('remote_capacity_stop_receipt') or stamp.get('section_output_receipt'):
+    if stamp.get('mapping_cursor') or stamp.get('context_stop_receipt') or stamp.get('remote_capacity_stop_receipt') or stamp.get('section_output_receipt'):
         origin = machine.node(s, stamp['root'])['context']
         if origin.get('conversation_id'):
             from conversation import workspace_handoff

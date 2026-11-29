@@ -15,6 +15,7 @@ from paging import Budget
 import architecture_role as role
 import orchestration as machine
 import repository_tools as repo
+from review_source_receipts import review_catalog
 
 VERSION = 4
 SELECTION_VERSION = 3
@@ -23,7 +24,7 @@ MEMORY_VERSION = 1
 REASONING_VERSION = 1
 SOURCE_RECALL_VERSION = 1
 GOVERNOR_VERSION = 1
-TARGET_PLAN_VERSION = 2
+TARGET_PLAN_VERSION = 4
 
 
 def _lineage(s, owner):
@@ -130,7 +131,7 @@ def _target_plan(s, sid, key):
     if row[4] != sha(canonical(list(row[:4]))):
         raise InvalidUpdate('Targeted discovery plan receipt changed')
     plan = json.loads(row[2])
-    if type(plan.get('version')) is not int or plan['version'] not in (1, 2):
+    if type(plan.get('version')) is not int or plan['version'] not in (1, 2, 3, 4):
         raise InvalidUpdate('Unsupported targeted discovery plan version')
     return plan
 
@@ -242,7 +243,7 @@ def _advance_targets(s, sid, p, key, owner, data, root, real, accepted, model_re
     if plan is None:
         from review_source_targets import select
         plan = {'version': TARGET_PLAN_VERSION, 'session': sid, 'key': key, 'owner': owner['id'],
-                'reads': select(data, repo.catalog(s, sid), p['request'])}
+                'reads': select(data, review_catalog(s, sid, p), p['request'], version=TARGET_PLAN_VERSION)}
         with s.db:
             s._audit('PARENT_DISCOVERY_TARGETS', plan)
     receipts, skipped, index = _target_progress(s, sid, owner, plan)
@@ -901,7 +902,7 @@ def _coverage(s, sid, p, accepted, receipts, reason):
         result['partial_source_sample'] = True
     if reason and reason.startswith('governor_'):
         from discovery_control import observe
-        result['governor'] = observe(sid, p, p['evidence_discovery']['key'], receipts, len(repo.catalog(s, sid)))
+        result['governor'] = observe(sid, p, p['evidence_discovery']['key'], receipts, len(review_catalog(s, sid, p)))
         result['partial_source_sample'] = True
         result['governor_stop'] = copy.deepcopy(p['evidence_discovery'].get('governor_stop'))
     return result
@@ -1005,7 +1006,7 @@ def check_request(s, sid, p):
     owner, key = scope(s, sid, p)
     if p.get('discovery_key') != key or p.get('evidence_discovery_version') != VERSION:
         raise InvalidUpdate('Evidence discovery request key changed')
-    names = repo.catalog(s, sid)
+    names = review_catalog(s, sid, p)
     machine.scope_check(owner, 'repository', names)
     if (p['repository']['catalog'] != names or p['repository']['total_files'] != len(names)
             or p['repository']['budget'] != repo.usage(s, sid)
@@ -1186,12 +1187,13 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
         return _finish(s, sid, p, key, accepted, receipts, 'proposal_rejected')
     remaining_ops = repo.usage(s, sid)
     if remaining_ops['decision'] != 'ALLOW': return _finish(s, sid, p, key, accepted, receipts, 'budget_boundary')
+    names = review_catalog(s, sid, p)
     controlled = bool(GOVERNOR_VERSION == 1 and SELECTION_VERSION == 3)
     if controlled:
         # Verify current source before deriving any navigation recommendation.
         _entries(s, sid, p['workspace'], receipts)
         from discovery_control import observe
-        progress = observe(sid, p, key, receipts, len(repo.catalog(s, sid)))
+        progress = observe(sid, p, key, receipts, len(names))
         from karma_adapter import KarmaAdapter
         routing = KarmaAdapter().discovery(progress)
         if routing['decision'] in ('BRIDGE', 'FIN') and routing['suggested_recovery'] == 'synthesize_partial':
@@ -1216,7 +1218,7 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
             discovery_key=key, discovery_previous=previous,
             phase='explore', pages=[], derived_from=[previous] if previous else [],
             handoff=__import__('review_role').compact(accepted[-1][2]) if accepted else None,
-            repository={'catalog': repo.catalog(s, sid), 'total_files': len(repo.catalog(s, sid)),
+            repository={'catalog': names, 'total_files': len(names),
                         'budget': remaining_ops, 'operations_remaining': max(0, remaining_ops['limit']-remaining_ops['used']),
                         'last_tool': repo.feedback(s, sid)},
             workspace_map=overview(data, min(8192, max(512, provider.budget.input_limit // 8)), p['request'], version=3),

@@ -85,6 +85,94 @@ class ProseEvidenceRankingTests(unittest.TestCase):
             self.assertEqual(len(ranked), len(set(ranked)))
             self.assertEqual(ranked, section_synthesis._rank_prose(dict(reversed(tuple(evidence.items()))), i, request))
 
+    def test_subsystem_receipts_stay_in_each_section_without_changing_saved_plans(self):
+        def span(path, role, body):
+            return {'path': path, 'start_line': 1, 'end_line': 3,
+                    'target_role': role, 'kind': 'discovery_read', 'text': body}
+        evidence = {
+            'entry': span('client/App.tsx', 'entry', 'function render() {\n  return loadUI();\n}'),
+            'ui': span('client/ui.ts', 'implementation', 'function render() {\n  return startFrame();\n}'),
+            'boot': span('client/start.ts', 'event_path', 'function main() {\n  return render();\n}'),
+            'core': span('core/basis.ts', 'requested_implementation',
+                         'function calculateBasis(t) {\n  return solve(t);\n}'),
+            'dep': span('core/solver.ts', 'dependency', 'function solve(t) {\n  return evaluate(t);\n}'),
+            'readme': span('README.md', 'purpose', '# Example\n\nAn application.'),
+        }
+        request = 'Review the app code base with a focus on its engine.'
+        for index in range(3):
+            for table in (evidence, dict(reversed(list(evidence.items())))):
+                self.assertEqual(section_synthesis._rank_prose(table, index, request)[0], 'core')
+        flow = section_synthesis._rank_prose(evidence, 1, request)
+        self.assertEqual(flow[:2], ['core', 'dep'])
+        plan = {'version': section_synthesis.SHARED_PROSE_VERSION, 'draft_mode': 'sectioned',
+                'sections': [flow] * 3}
+        source = {'contract': {'constraints': {}}, 'request': request, 'workspace': '/workspace'}
+        packet = section_synthesis._packet(source, evidence, plan, 1, 'section_writer', 0,
+                                           vars(Budget(8192, 1536, 256)))
+        view = json.loads(section_synthesis.messages('section_writer', packet)[1]['content'])
+        self.assertIn('selected_for', view['evidence']['core'])
+        self.assertEqual(view['evidence']['core']['text'], evidence['core']['text'])
+        self.assertNotIn('selected_for', view['evidence']['entry'])
+        self.assertEqual(section_synthesis._rank_prose(evidence, 1, request, version=5)[:3],
+                         ['entry', 'ui', 'boot'])
+
+    def test_section_evidence_addresses_purpose_flow_and_a_measurable_boundary(self):
+        def span(path, start, text, role=None):
+            return dict(path=path, start_line=start, end_line=start + len(text.splitlines()) - 1,
+                        text=text, target_role=role)
+        evidence = {
+            'impl': span('engine/core.ts', 4, 'export function measure(x) {\n  return normalize(x);\n}',
+                         'requested_implementation'),
+            'caller': span('app/start.ts', 3, 'const v = measure(raw);\nshow(v);', 'dependency'),
+            'angle': span('engine/units.ts', 10, 'function normalize(x) {\n  return x % 360;\n}'),
+            'unrelated': span('ui/log.ts', 1, 'function log(x) {\n  return console.log(x);\n}'),
+            'guard': span('engine/core.ts', 28, 'if (!samples.length) throw Empty();\nreturn samples[0];'),
+        }
+        modules = [{'path': 'engine/core.ts', 'imports': ['./units']},
+                   {'path': 'app/start.ts', 'imports': ['../engine/core']},
+                   {'path': 'ui/form.ts', 'imports': ['./log']},
+                   {'path': 'ui/buttons.ts', 'imports': ['./log']}]
+        def pick(section, units=evidence):
+            return section_synthesis._rank_prose(units, section, 'Review the measurement engine.', modules=modules)
+        self.assertEqual(pick(0)[:2], ['impl', 'angle'])
+        self.assertEqual(pick(1)[:2], ['caller', 'impl'])
+        self.assertEqual(pick(2)[0], 'guard')
+        for section in range(3):
+            self.assertEqual(pick(section, {'impl': evidence['impl']}), ['impl'])
+
+    def test_new_writer_and_reviewer_keep_acronyms_bound_to_the_cited_text(self):
+        evidence = {'source0': {'path': 'kernel.ts', 'text': 'const flag = ABC;', 'start_line': 1}}
+        for version in (6, 7):
+            packet = {'section_version': version, 'section_mode': 'sectioned', 'attempt': 0,
+                      'section_index': 1, 'section_sources': [['source0']] * 3, 'evidence': evidence,
+                      'request': 'Explain it.', 'requirements': {}, 'pinned': [],
+                      'claim': {'sentences': [{'text': 'It uses ABC.', 'sources': ['source0']}]}}
+            writer, view = section_synthesis.messages('section_writer', packet)
+            reviewer, _ = section_synthesis.messages('section_reviewer', packet)
+            if version == 7:
+                self.assertIn('Expand an acronym only', writer['content'])
+                self.assertIn('acronym expansion', reviewer['content'])
+                self.assertIn('Reserve recommendations for the assessment', writer['content'])
+                self.assertIn('concrete call', json.loads(view['content'])['outline']['1']['focus'])
+            else:
+                self.assertNotIn('acronym', writer['content'])
+                self.assertNotIn('acronym', reviewer['content'])
+
+    def test_new_section_packing_skips_an_oversize_middle_window(self):
+        evidence = {eid: {'path': eid + '.py', 'start_line': 1, 'text': body}
+                    for eid, body in [('core', 'def compute(): return 1'),
+                                      ('big', 'long line\n' * 1400), ('dependency', 'def dep(): return 2')]}
+        groups = [list(evidence)] * 3
+        source = {'contract': {'constraints': {}}, 'request': 'Review the engine.', 'workspace': '/workspace'}
+        for version, expected in ((5, ['core']), (section_synthesis.SHARED_PROSE_VERSION, ['core', 'dependency'])):
+            with self.subTest(version=version):
+                plan = {'version': version, 'draft_mode': 'sectioned', 'sections': groups}
+                packet = section_synthesis._packet(source, evidence, plan, 0, 'section_writer', 0,
+                                                   vars(Budget(6000, 1536, 256)))
+                self.assertEqual(packet['section_sources'][0], expected)
+                self.assertEqual(packet['evidence'], {eid: evidence[eid] for eid in expected})
+                self.assertEqual(groups[0], list(evidence))
+
     def test_sectioned_writer_only_drops_unfitted_whole_source_windows(self):
         evidence = {eid: {'path': eid + '.py', 'start_line': 1,
                           'text': 'def step():\n    return "départ"\n' * 38}

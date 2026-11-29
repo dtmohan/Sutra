@@ -1,6 +1,8 @@
 """Recognize document review targets and explicitly supplied document text."""
 
+import json
 import re
+from pathlib import Path
 from typing import Optional
 
 
@@ -36,8 +38,8 @@ _NEGATED_DOCUMENT_ACTION = re.compile(
 )
 _CLAUSE_END = re.compile(r"[?!;]|\.(?=\s|$)")
 _GREETING = re.compile(
-    r"(?:hi|hello|hey)(?:\s+(?:there|sutra))?[.!?]*|good\s+(?:morning|afternoon|evening)[.!?]*",
-    re.IGNORECASE,
+    json.loads(Path(__file__).with_name('standalone-greeting.json').read_text())['pattern'],
+    re.IGNORECASE | re.ASCII,
 )
 
 DOCUMENT_TEXT_REQUIRED = "Paste the document or the sections you want reviewed under a “Document text:” heading."
@@ -117,9 +119,19 @@ def document_file_target(prompt: str, *, classified=False) -> Optional[str]:
     return None
 
 
+def greeting_salutation(prompt: str) -> Optional[str]:
+    if not isinstance(prompt, str) or len(prompt) > 1800:
+        return None
+    match = _GREETING.fullmatch(prompt.strip(' \t\r\n'))
+    if not match:
+        return None
+    daypart = match.group(1)
+    return 'Good '+daypart.lower()+'!' if daypart else 'Hello!'
+
+
 def may_use_retained_document(prompt: str) -> bool:
     """A fresh reference or explicit re-read takes precedence over a snapshot."""
-    return bool(isinstance(prompt, str) and not _GREETING.fullmatch(prompt.strip()) and not has_document_text(prompt)
+    return bool(isinstance(prompt, str) and not greeting_salutation(prompt.strip()) and not has_document_text(prompt)
                 and not re.search(r'\.(?:docx?|pdf)\b', prompt, re.IGNORECASE)
                 and not re.search(
                     rf'\b(?:another|different|new|updated|latest|revised|fresh)\s+'

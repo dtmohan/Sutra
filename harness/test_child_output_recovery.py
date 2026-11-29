@@ -39,6 +39,68 @@ class ChildAdmissionRecoveryTests(unittest.TestCase):
     children = fixtures.OrchestrationTests.children
     provider = fixtures.OrchestrationTests.provider
 
+    def test_new_accepted_child_slice_can_defer_independently_on_the_same_model(self):
+        fixtures.OrchestrationTests.sources_for_slices(self)
+        ready = self.children()
+        fid = ready['flow_id']
+        with patch('invocation_timing.require_headroom', side_effect=BridgeStepRequired(150, 170)):
+            first = self.step(ready)
+        previous = machine.events(self.s, fid)[-1]['data']['model_slice_deferral']
+        original_call = fixtures.Child.call
+        def checkpoint(worker, *args):
+            proposal, record = original_call(worker, *args)
+            proposal['slice_status'] = 'continue'
+            return proposal, record
+        with patch.object(fixtures.Child, 'call', checkpoint):
+            advanced = self.step(first)
+        self.assertEqual(advanced['child']['slice_status'], 'checkpoint')
+        with patch('invocation_timing.require_headroom', side_effect=BridgeStepRequired(150, 170)):
+            next_slice = self.step(advanced)
+        self.assertEqual(next_slice['state'], 'CHILDREN')
+        self.assertIsNone(next_slice['stop'])
+        current = machine.events(self.s, fid)[-1]['data']['model_slice_deferral']
+        self.assertEqual(current['model'], previous['model'])
+        self.assertNotEqual(current['intent'], previous['intent'])
+        self.assertNotEqual(current['charge_head'], previous['charge_head'])
+        self.assertEqual(current['slice']['predecessor'], advanced['child']['result']['invocation_id'])
+        self.assertEqual(current['slice']['ordinal'], previous['slice']['ordinal'] + 1)
+        self.assertTrue(self.until('DONE', next_slice)['data']['result']['admission']['admitted'])
+
+    def test_identical_preparation_pauses_once_across_reload_without_spending_model_calls(self):
+        out = self.children()
+        sid = self.meta['active']
+        child_id = out['children'][0]['id']
+        pins, permissions = self.s.pinned(sid), machine.permissions(self.s, sid)
+        with patch('invocation_timing.require_headroom', side_effect=BridgeStepRequired(150, 170)):
+            deferred = self.step(out)
+            spent = review_budget.usage(self.s, sid)
+            previous = machine.events(self.s, out['flow_id'])[-1]['data']['model_slice_deferral']
+            self.assertEqual(len(previous['intent']), 64)
+            self.assertEqual(previous['owner'], child_id)
+            self.s.close()
+            self.s = InvocationLedger(self.root / 'state.sqlite')
+            paused = self.step(deferred)
+            self.assertEqual(paused['state'], 'PAUSED')
+            self.assertEqual(paused['stop']['status'], 'model_preparation_timeout')
+            self.assertEqual(paused['stop']['available_seconds'], 170)
+            self.assertEqual(paused['stop']['slice_ordinal'], 1)
+            self.assertEqual(paused['continuation']['kernel']['decision'], 'FIN')
+            self.assertEqual(paused['continuation']['reason'], paused['stop']['error'])
+            self.assertEqual(review_budget.usage(self.s, sid), spent)
+            self.tier = 'high'
+            resumed = self.step(paused, event='resume')
+            changed = self.step(resumed)
+            self.assertEqual(changed['state'], 'CHILDREN')
+            candidate = machine.events(self.s, out['flow_id'])[-1]['data']['model_slice_deferral']
+            self.assertEqual(previous['slice'], candidate['slice'])
+            self.assertNotEqual(previous['intent'], candidate['intent'])
+            self.assertEqual(spent, review_budget.usage(self.s, sid))
+        completed = self.until('DONE', changed)
+        self.assertTrue(completed['data']['result']['admission']['admitted'])
+        self.assertEqual(self.s.pinned(sid), pins)
+        self.assertEqual(machine.permissions(self.s, sid), permissions)
+        self.assertTrue(self.s.verify_invocations(sid))
+
     def test_failed_remote_sample_is_hash_chained_before_pause_then_switch_resume(self):
         out = self.step(self.children())
         sid = self.meta['active']

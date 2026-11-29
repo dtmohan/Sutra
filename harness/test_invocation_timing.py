@@ -100,6 +100,26 @@ class TimingPolicyTests(unittest.TestCase):
             with self.assertRaises(timing.BridgeStepRequired): timing.require_headroom(value)
         with patch.object(lifecycle, 'remaining', return_value=450): timing.require_headroom(value)
 
+    def test_current_child_slice_fits_actual_bridge_after_preparation(self):
+        child = {'child_transport_version': 2, 'child_slice': {'ordinal': 9}}
+        ledger = Mock()
+        ledger.run.return_value = {'session': 'review'}
+        frame = {'limits': {'seconds': 750}, 'used': {'seconds': 184}}
+        with patch('orchestration.ACTIVE', Mock(get=Mock(return_value='branch'))), \
+                patch('orchestration.gates', return_value=[frame]), \
+                patch.object(review_budget, 'usage', return_value=None):
+            for available, expected in ((450, 360), (382.1, 351), (181, 150), (179.9, 150)):
+                with self.subTest(available=available), patch.object(lifecycle, 'remaining', return_value=available):
+                    value = timing.plan(self.provider, 'subagent', child, ledger=ledger, run_id='run')
+                    self.assertEqual(timing.validate(value, 'subagent', child, 8192), expected)
+                    self.assertEqual(timing.reserved_seconds({'role':'subagent', 'transport_timing':value,
+                        'budget_profile':{'response_reserve':8192}}), expected)
+                    if available < expected + timing.BRIDGE_HEADROOM:
+                        with self.assertRaises(timing.BridgeStepRequired):
+                            timing.require_headroom(value)
+                    else:
+                        timing.require_headroom(value)
+
     def test_strata_stream_uses_the_same_committed_deadline(self):
         for seconds in (360, 150):
             clock = SimpleNamespace(now=0.)

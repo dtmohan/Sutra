@@ -545,6 +545,9 @@ def build(system, payload, schema, *, packing=None):
                 'unresolved_check_unverified': copy.deepcopy(
                     (payload.get('child_checkpoint') or payload.get('recovery_checkpoint'))[-1]['remaining']),
                 'meaning': 'The requested declaration bodies were supplied. Return supported findings and unresolved gaps for parent synthesis.'}
+            if handoff.get('basis') == 'last_funded_child_call':
+                body['source_review_stage']['meaning'] = ('Summarize the findings supported by these source lines and earlier '
+                    'checkpoints for the parent. List unresolved checks separately. Coverage is partial.')
         handoff = payload.get('conversation_handoff') or {}
         if handoff:
             body['conversation_note_unverified'] = note_view(handoff)
@@ -733,7 +736,8 @@ def build(system, payload, schema, *, packing=None):
                 wire_system += ' Put any optional self-assessment inside task_observation.'
             if role == 'chat_reviewer':
                 wire_system += SYNTHESIS_GUIDANCE
-        if role == 'subagent' and payload.get('child_slice'):
+        if (role == 'subagent' and payload.get('child_slice')
+                and (payload.get('child_source_handoff') or {}).get('basis') != 'last_funded_child_call'):
             wire_system += (
                 ' Work on one bounded unit of the branch in this call. Use the saved findings and next steps as context. '
                 'Set slice_status to continue only for an unresolved check within this branch. Give a concise finding '
