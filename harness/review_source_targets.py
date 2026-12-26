@@ -73,6 +73,7 @@ def select(data, catalog, request, *, version=4):
         not focus.mentions_module(call['path']), registration_priority(call),
         priority[call['path']], call['line'], call['id']))
     boundary = None
+    boundary_sites = ()
     weights = {}
     if version >= 4 and len(paths) > 1:
         from review_context import MappedFocus, select_boundary
@@ -82,7 +83,8 @@ def select(data, catalog, request, *, version=4):
         if profile.broad_review():
             production = [path for path in paths if not profile.auxiliary(path)]
             subject = max(weights, key=lambda p: (weights[p], -priority[p])) if weights else None
-            boundary = select_boundary(profile.boundaries, production, subject, weights)
+            boundary_sites = profile.boundaries
+            boundary = select_boundary(boundary_sites, production, subject, weights)
             if boundary:
                 entry = boundary
     elif version == 3 and len(paths) > 1:
@@ -97,6 +99,23 @@ def select(data, catalog, request, *, version=4):
             targets.append({'role': role, 'path': path, 'line': line,
                             'profile': {'version': 1, 'max_bytes': 16384, 'max_lines': lines}})
 
+    entry_lines = 32
+    handler_target = None
+    if version >= 5 and boundary:
+        # Stop the source window at the next registered handler. Adjacent routes
+        # can have entirely different effects, even when in the same module.
+        entry_lines = min([entry_lines] + [site[0]['line'] - entry_line for site in boundary_sites
+                         if site[0]['path'] == entry_path and site[0]['line'] > entry_line])
+        handlers = {n['id'] for n in nodes.values() if n['path'] == entry_path
+                    and n['line'] == entry_line and '<anonymous' in n['name']}
+        calls = graph['calls']
+        targets_in_handler = [nodes[c['target']] for c in calls
+                              if c['source'] in handlers and c.get('target') in nodes]
+        # A callback with both validation and delegation often enters the
+        # substantive implementation via the callee with the most mapped work.
+        if targets_in_handler:
+            activity = Counter(c['source'] for c in calls)
+            handler_target = max(targets_in_handler, key=lambda n: activity[n['id']])
     purpose = _document(catalog, PURPOSE, entry_path, focus)
     add('purpose', purpose, 1, 256)
     if version >= 3 and len(paths) > 1:
@@ -109,18 +128,22 @@ def select(data, catalog, request, *, version=4):
             other = _connected_address(graph, nodes, priority, path,
                                        anchor['id'] if anchor else None, weights)
             if boundary:
-                add('entry', entry_path, entry_line, 32)
+                add('entry', entry_path, entry_line, entry_lines)
+            if handler_target:
+                add('handler_callee', handler_target['path'], handler_target['line'], 64)
             if other:
                 add('dependency', *other, 64)
             if not boundary:
-                add('entry', entry_path, entry_line, 32)
+                add('entry', entry_path, entry_line, entry_lines)
             if not other and len(paths) > 1:
                 alternatives = [p for p in paths if not any(row['path'] == p for row in targets)]
                 if alternatives:
                     add('alternate_source', max(alternatives, key=lambda p: weights.get(p, 0)), 1, 64)
             add('validation', _document(catalog, VALIDATION, entry_path, focus), 1, 256)
             return targets
-    add('entry', entry_path, entry_line, 32)
+    add('entry', entry_path, entry_line, entry_lines)
+    if handler_target:
+        add('handler_callee', handler_target['path'], handler_target['line'], 64)
     declarations = ranked_declarations(graph, entry_path, request)
     callee = nodes.get(entry.get('target')) if entry else None
     if entry and expression(entry) == 'requestanimationframe':
@@ -152,3 +175,28 @@ def select(data, catalog, request, *, version=4):
         elif len(paths) > 1:
             add('alternate_source', next(path for path in paths if path != entry_path), 1, 64)
     return targets
+
+
+
+def visible_call_targets(data, evidence, catalog, limit=16):
+    """Navigation addresses for resolved calls in the actual delivered units."""
+    catalog = set(catalog)
+    spans = {}
+    for unit in evidence:
+        first = unit['line']
+        spans.setdefault(unit['path'], []).append((first, first + len(unit['text'].splitlines()) - 1))
+    nodes = {n['id']: n for n in data['graph']['nodes'] if n['path'] in catalog}
+    addresses = []
+    seen = set()
+    for call in data['graph']['calls']:
+        if not any(lo <= call['line'] <= hi for lo, hi in spans.get(call['path'], ())):
+            continue
+        target = nodes.get(call.get('target'))
+        if target is None or target['id'] in seen:
+            continue
+        seen.add(target['id'])
+        addresses.append({'caller_path': call['path'], 'caller_line': call['line'],
+                          'name': target['name'], 'path': target['path'], 'line': target['line']})
+        if len(addresses) >= limit:
+            break
+    return addresses

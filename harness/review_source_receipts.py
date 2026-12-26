@@ -77,8 +77,8 @@ def _preparation(s, node, purpose):
 
 
 def review_catalog(s, sid, packet):
-    """While summarizing a partial map, offer only its receipt-backed candidates."""
-    from repository_tools import catalog
+    """Offer mapped code and, for question discovery, catalogued documentation."""
+    from repository_tools import catalog, scoped
     names = catalog(s, sid)
     owner = machine.node(s, packet['snapshot_owner'])
     flow_id = owner.get('flow_id')
@@ -96,6 +96,12 @@ def review_catalog(s, sid, packet):
                 and proof.get('owner') == owner['id'] and proof.get('workspace') == packet['workspace']
                 and proof.get('binding') == owner['binding'] and owner['session'] == sid):
             eligible = set(proof['candidates'])
+            if packet.get('discovery_question_version') == 1:
+                # Documentation does not participate in the AST pass. A partial
+                # code map still has a separate, verified repository catalog.
+                roots = owner['permissions']['read_paths']
+                eligible.update(name for name in names if Path(name).suffix.lower() in ('.md', '.txt')
+                                and scoped(name, roots))
             return [name for name in names if name in eligible]
     raise InvalidUpdate('Partial review source preparation is unavailable')
 

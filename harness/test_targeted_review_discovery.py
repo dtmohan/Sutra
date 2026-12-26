@@ -1,5 +1,6 @@
 """Host-planned reads use the normal scoped repository effects on resume."""
 import copy
+import os
 import unittest
 from unittest.mock import patch
 
@@ -112,6 +113,175 @@ class TargetedDiscoveryTests(unittest.TestCase):
         changed['evidence_discovery']['skipped_targets'][0]['path'] = 'other.md'
         with self.assertRaisesRegex(InvalidUpdate, 'checkpoint changed'):
             discovery.checkpoint_receipts(self.s, sid, changed)
+
+    def test_question_read_follows_seed_and_recovers_across_model_switch(self):
+        self.actions = [{'kind': 'read', 'target': 'part3.py'}, {'kind': 'report'}]
+        current = self.until('SYNTHESIS')
+        sid = self.meta['active']
+        original = discovery.advance
+        def questions(*args, **kwargs):
+            kwargs['targeted'] = 'questions'
+            result = original(*args, **kwargs)
+            self.captured.append((copy.deepcopy(args[2]), result))
+            return result
+        with patch.object(discovery, 'advance', side_effect=questions):
+            for _ in range(12):
+                current = self.step(current)
+                _, result = self.captured[-1]
+                if len(self.calls) == 1:
+                    before = result['checkpoint']
+                    break
+            self.assertEqual(len(self.calls), 1, result)
+            self.assertTrue(before['receipts'])
+            seed_paths = {e['path'] for e in self.calls[0]['evidence']}
+            self.assertTrue(seed_paths)
+            self.s.close()
+            self.s = InvocationLedger(self.root / 'state.sqlite')
+            self.tier = 'high'
+            for _ in range(8):
+                current = self.step(current)
+                packet, result = self.captured[-1]
+                if result['complete']:
+                    break
+        self.assertEqual([p['discovery_question_version'] for p in self.calls], [1, 1])
+        self.assertEqual(result['checkpoint']['stop_reason'], 'evidence_complete')
+        self.assertEqual(before['key'], result['checkpoint']['key'])
+        self.assertEqual(before['receipts'], result['checkpoint']['receipts'])
+        records = discovery.checkpoint_receipts(self.s, sid, packet)
+        self.assertEqual([r['operation']['target'] for r in records if r['operation'].get('invocation_id')], ['part3.py'])
+        self.assertEqual(self.calls[0]['contract'], self.calls[1]['contract'])
+        self.assertTrue(self.s.audit_valid())
+
+    def test_question_checkpoint_keeps_oversized_skips_when_report_budget_is_protected(self):
+        current, required, limit = self.oversized_first_target()
+        sid = self.meta['active']
+        original = discovery.advance
+        def questions(*args, **kwargs):
+            kwargs['targeted'] = 'questions'
+            result = original(*args, **kwargs)
+            self.captured.append((copy.deepcopy(args[2]), result))
+            return result
+        original_gates = machine.gates
+        def limited(store, owner, cost, *args, **kwargs):
+            frames = original_gates(store, owner, cost, *args, **kwargs)
+            if cost == {'calls': 7, 'operations': 1}:
+                frames.append({'decision': 'FIN', 'limiting_dimension': 'calls'})
+            return frames
+        with patch.object(discovery, 'advance', side_effect=questions), patch.object(machine, 'gates', side_effect=limited):
+            for _ in range(12):
+                current = self.step(current)
+                packet, result = self.captured[-1]
+                if result['complete']:
+                    break
+        self.assertEqual(result['checkpoint']['stop_reason'], 'question_report_holdback')
+        [skip] = result['checkpoint']['skipped_targets']
+        self.assertEqual((skip['path'], skip['required_bytes'], skip['page_limit_bytes']), ('README.md', required, limit))
+        self.assertEqual(self.calls, [])
+        self.assertTrue(discovery.checkpoint_receipts(self.s, sid, packet))
+        self.assertIn('VALIDATION.md', result['followups'])
+        self.assertTrue(self.s.audit_valid())
+
+    def check_output_repair(self, preference, measured=2048, switch=False):
+        from local_model import OutputLimitExceeded
+        from invocation_gateway import consume_dispatch
+        from reasoning_policy import check_provider
+        import architecture_role
+        self.actions = [{'kind': 'report'}]
+        frontier = self.until('SYNTHESIS')
+        sid = self.meta['active']
+        original_provider, original_step = self.provider, discovery.advance
+        attempts = []
+        def provider(stage):
+            model = original_provider(stage)
+            if stage != 'synthesis':
+                return model
+            worker = model.discovery_provider
+            worker.context_metadata = {'thinking': {'values': [True], 'default': True}}
+            normal = worker.call
+            def timeout_once(cid, system, packet, schema):
+                attempts.append(copy.deepcopy(packet))
+                if len(attempts) == 1:
+                    consume_dispatch(cid, worker.model, system, packet, schema)
+                    error = OutputLimitExceeded('Fixture exhausted its output allowance')
+                    error.call_record = {'call_id': cid, 'ok': False,
+                                         'response': {'eval_count': measured, 'prompt_eval_count': 412}}
+                    raise error
+                repair = packet.get('discovery_reasoning_repair')
+                if repair:
+                    forged = copy.deepcopy(packet)
+                    forged['discovery_reasoning_repair']['receipt'] = '0' * 64
+                    with self.assertRaisesRegex(InvalidUpdate, 'own measured output-limit'):
+                        architecture_role.request_check(self.s, sid, forged)
+                    forged['discovery_reasoning_repair']['model'] = 'other-model'
+                    with self.assertRaisesRegex(InvalidUpdate, 'another model'):
+                        check_provider(worker, forged)
+                return normal(cid, system, packet, schema)
+            worker.call = timeout_once
+            return model
+        def questions(*args, **kwargs):
+            kwargs['targeted'] = 'questions'
+            return original_step(*args, **kwargs)
+        self.provider = provider
+        with patch.dict(os.environ, SUTRA_THINKING=preference), patch.object(discovery, 'advance', side_effect=questions):
+            for _ in range(10):
+                frontier = self.step(frontier)
+                if len(attempts) == 1:
+                    spent = review_budget.usage(self.s, sid)
+                    self.s.close()
+                    self.s = InvocationLedger(self.root / 'state.sqlite')
+                    if switch:
+                        self.tier = 'high'
+                if len(attempts) >= 2:
+                    break
+        first, retry = attempts
+        lowered = preference == 'adaptive' and measured == 2048 and not switch
+        self.assertEqual(first['reasoning']['requested'], True)
+        self.assertEqual(retry['reasoning']['requested'], not lowered)
+        self.assertEqual('discovery_reasoning_repair' in retry, lowered)
+        self.assertEqual(first['contract'], retry['contract'])
+        self.assertEqual(first['evidence'], retry['evidence'])
+        self.assertEqual(first['memory_budget']['response_reserve'], retry['memory_budget']['response_reserve'])
+        final = review_budget.usage(self.s, sid)
+        self.assertEqual(spent['limits'], final['limits'])
+        self.assertEqual(final['used']['calls'], spent['used']['calls'] + 1)
+        self.assertGreater(final['used']['tokens'], spent['used']['tokens'])
+
+    def test_measured_question_output_limit_lowers_adaptive_on_existing_retry(self):
+        self.check_output_repair('adaptive')
+
+    def test_explicit_on_stays_on_after_output_limit(self):
+        self.check_output_repair('on')
+
+    def test_unmeasured_limit_leaves_adaptive_unchanged(self):
+        self.check_output_repair('adaptive', measured=None)
+
+    def test_different_model_does_not_inherit_effort_repair(self):
+        self.check_output_repair('adaptive', switch=True)
+
+    def test_entry_seed_and_same_file_callee_do_not_include_neighboring_handler(self):
+        sources = {'app.ts': 'function mount(app: Express) {\n'
+                   'app.post("/chart", (req, res) => { compute(req.body); });\n'
+                   'app.get("/unrelated", (req, res) => { scanEverything(); });\n}\n' + '\n' * 20
+                   + 'function compute(input) { if (cached(input)) return stored; return calculate(input); }',
+                   'lib.ts': 'export const helper = 1;'}
+        nodes = [{'id': 'root', 'name': '<module>', 'path': 'app.ts', 'line': 1},
+                 {'id': 'handler', 'name': '<anonymous@2>', 'path': 'app.ts', 'line': 2},
+                 {'id': 'compute', 'name': 'compute', 'path': 'app.ts', 'line': 25}]
+        def call(line, source, expression, target=None):
+            return {'id': expression, 'line': line, 'source': source, 'path': 'app.ts', 'expression': expression,
+                    'target': target, 'text': sources['app.ts'].splitlines()[line - 1]}
+        graph = {'nodes': nodes, 'calls': [call(2, 'root', 'app.post'), call(2, 'handler', 'compute', 'compute'),
+                                           call(3, 'root', 'app.get')]}
+        data = {'sources': sources, 'graph': graph}
+        targets = select(data, list(sources), 'Review this codebase', version=5)
+        entry = next(t for t in targets if t['role'] == 'entry')
+        impl = next(t for t in targets if t['role'] == 'handler_callee')
+        self.assertEqual((entry['path'], entry['line'], entry['profile']['max_lines']), ('app.ts', 2, 1))
+        self.assertEqual((impl['path'], impl['line']), ('app.ts', 25))
+        from review_source_targets import visible_call_targets
+        visible = [{'path': 'app.ts', 'line': 2, 'text': sources['app.ts'].splitlines()[1]}]
+        self.assertEqual([r['name'] for r in visible_call_targets(data, visible, list(sources))], ['compute'])
+        self.assertEqual(visible_call_targets(data, visible, ['lib.ts']), [])
 
     def test_legacy_oversized_target_checkpoints_keep_original_stop_semantics(self):
         current, _, _ = self.oversized_first_target()

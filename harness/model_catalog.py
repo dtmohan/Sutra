@@ -67,3 +67,9 @@ def combined(ollama):
         from remote_model import append_catalog as append_remotes
         result = append_remotes(result)
     return result
+
+
+if __name__ == '__main__':
+    import json
+    from vscode_bridge import ollama
+    print(json.dumps(combined(ollama)))

@@ -59,7 +59,7 @@ def bind(provider, payload, *, bounded_selection=False, preference=None, synthes
     step = int(preference == 'adaptive' and len(ladder(cap)) > 1
                and ((synthesis_attempts > 1 and _synthesis_headroom(payload))
                     or (evaluating_claims and _claim_headroom(payload))
-                    or (discovery and _discovery_source(payload))))
+                    or (discovery and _discovery_source(payload) and 'discovery_reasoning_repair' not in payload)))
     plan = make(cap, preference, step)
     provider.thinking = plan['requested']
     payload['reasoning'] = plan
@@ -76,7 +76,10 @@ def check(payload, *, synthesis=False):
         validate(plan)
         if discovery:
             step = int(plan['preference'] == 'adaptive' and len(ladder(plan['capabilities'])) > 1
-                       and _discovery_source(payload))
+                       and _discovery_source(payload) and 'discovery_reasoning_repair' not in payload)
+            if 'discovery_reasoning_repair' in payload and (payload.get('discovery_question_version') != 1
+                    or plan['preference'] != 'adaptive' or plan['requested'] is not False):
+                raise InvalidUpdate('Discovery output repair requires the lowest supported Adaptive control')
             if plan['step'] != step:
                 raise InvalidUpdate('Discovery reasoning differs from its source context and supported controls')
             return

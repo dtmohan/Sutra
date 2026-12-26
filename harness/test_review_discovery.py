@@ -94,6 +94,7 @@ class DiscoveryToolTests(unittest.TestCase):
         omitted = {f'generated{i}.html' for i in range(10)}
         for path in omitted:
             (self.ws / path).write_text('<html>' + 'x' * (1024 * 1024) + '</html>')
+        (self.ws / 'README.md').write_text('# Project overview\nArchitecture and module responsibilities.\n')
         self.actions = [{'kind': 'list', 'line': 1}, {'kind': 'search', 'query': 'def part0'},
                         {'kind': 'read', 'target': 'part0.py'}, {'kind': 'read', 'target': 'part1.py'},
                         {'kind': 'report'}]
@@ -104,6 +105,10 @@ class DiscoveryToolTests(unittest.TestCase):
         self.assertLess(len(exclusions['files']), len(omitted))
         for decision in self.calls:
             self.assertEqual(set(decision['repository']['catalog']), {f'part{i}.py' for i in range(4)})
+        from review_source_receipts import review_catalog
+        question_packet = dict(packet, discovery_question_version=1)
+        self.assertEqual(set(review_catalog(self.s, sid, question_packet)),
+                         {'README.md', *(f'part{i}.py' for i in range(4))})
         effects = [r for r in repo.records(self.s, sid) if r['operation']['kind'] in ('search', 'list')]
         listing = next(r for r in effects if r['operation']['kind'] == 'list')
         self.assertTrue(omitted.isdisjoint(listing['result']['files']))

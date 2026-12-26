@@ -77,34 +77,48 @@ function setup(saved={}){
 }
 (async()=>{
  const checks=[];const h=setup();
- assert.equal(h.discoveries(),1);assert.equal(h.provider.provideLanguageModelChatInformation().length,4);assert.equal(h.calls.length,0);
- assert.deepEqual(h.provider.provideLanguageModelChatInformation().map(m=>m.id),['karma-auto','karma-low','karma-mid','karma-high']);
+ assert.equal(h.discoveries(),1);assert.equal((await h.provider.provideLanguageModelChatInformation()).length,4);assert.equal(h.calls.length,0);
+ assert.deepEqual((await h.provider.provideLanguageModelChatInformation()).map(m=>m.id),['karma-auto','karma-low','karma-mid','karma-high']);
+ {
+  const cold=setup();let available={},finish;
+  cold.deps.modelContextLimits=()=>available;
+  cold.deps.prepareHostModelCatalog=()=>new Promise(resolve=>{finish=resolve;});
+  let published=false;
+  const first=cold.provider.provideLanguageModelChatInformation().then(models=>{published=true;return models;});
+  await Promise.resolve();
+  assert.equal(published,false,'Do not publish the 8K fallback while the configured model catalog is being read');
+  available={'model-a':65536,'model-b':65536,'model-c':65536};
+  finish();
+  assert.deepEqual((await first).map(model=>model.maxInputTokens),Array(4).fill(28672));
+  assert.equal(cold.calls.length,0);
+  checks.push('cold chat model enumeration waits for configured limits before returning its first prompt budget');
+ }
  {
   const capacity=setup();let updates=0;
   capacity.provider.onDidChangeLanguageModelChatInformation(()=>updates++);
-  const limits=()=>capacity.provider.provideLanguageModelChatInformation().map(model=>
+  const limits=async()=>(await capacity.provider.provideLanguageModelChatInformation()).map(model=>
     [model.maxContextWindowTokens,model.maxInputTokens,model.maxOutputTokens]);
-  assert.deepEqual(limits(),Array.from({length:4},()=>[8192,7168,1024]));
+  assert.deepEqual(await limits(),Array.from({length:4},()=>[8192,7168,1024]));
   let observed={'model-a':16384,'model-b':32768,'model-c':65536};
   capacity.deps.modelContextLimits=()=>observed;
   capacity.controller.modelCatalogChanged();
   assert.equal(updates,1);
-  assert.deepEqual(limits(),[[16384,14336,2048],[16384,14336,2048],[32768,28672,4096],[32768,28672,4096]]);
+  assert.deepEqual(await limits(),[[16384,14336,2048],[16384,14336,2048],[32768,28672,4096],[32768,28672,4096]]);
   capacity.controller.modelCatalogChanged();
   assert.equal(updates,1);
   observed={'model-a':32768,'model-b':32768,'model-c':65536};
   capacity.controller.modelCatalogChanged();
   assert.equal(updates,2);
-  assert.deepEqual(limits(),Array.from({length:4},()=>[32768,28672,4096]));
+  assert.deepEqual(await limits(),Array.from({length:4},()=>[32768,28672,4096]));
   const modelSettings=capacity.deps.modelSettings;
   capacity.deps.modelSettings=()=>({...modelSettings(),low:'unknown'});
   capacity.changeConfiguration('karma.models');
   assert.equal(updates,3);
-  assert.deepEqual(limits(),[[8192,7168,1024],[8192,7168,1024],[32768,28672,4096],[32768,28672,4096]]);
+  assert.deepEqual(await limits(),[[8192,7168,1024],[8192,7168,1024],[32768,28672,4096],[32768,28672,4096]]);
   capacity.deps.modelSettings=()=>({low:'model-a',mid:'',high:''});
   capacity.changeConfiguration('karma.models');
   assert.equal(updates,4);
-  assert.deepEqual(limits(),[[32768,28672,4096],[32768,28672,4096]]);
+  assert.deepEqual(await limits(),[[32768,28672,4096],[32768,28672,4096]]);
   assert.equal(capacity.calls.length,0);
   checks.push('chat advertises catalog-derived tier windows and a conservative Auto baseline, without dispatch or an optimistic 64K window');
  }
@@ -183,6 +197,23 @@ function setup(saved={}){
   assert.match(note,/4 files exceeded the mapping page limit/);assert(!note.includes('[link](x)'));
   assert(!note.includes('received source excerpts'));
   checks.push('bounded review chat and review details distinguish the mapped total from synthesis excerpts and name an oversized file with measured sizes and the full omission count');
+ }
+ {
+  const host=setup();await host.arm();host.kind('report');
+  const backend=host.deps.request;
+  const suggestion='**Suggested verification from the source**\n\nExercise the failure branch and check the status.';
+  host.deps.request=async(m,t)=>{
+   const out=await backend(m,t);
+   if(m.event!=='step'||out.state!=='DONE')return out;
+   return {...out,data:{...out.data,report_markdown:'Unverified draft text',
+    suggested_verification:{authority:'host_source_check',markdown:suggestion},
+    result:{...out.data.result,admission:{admitted:false,errors:['No model section passed']},accepted_output:null}}};
+  };
+  const response=await host.send('auto',[{role:1,content:[new Text('Review the project architecture')]}]);
+  const rendered=response.map(part=>part.value||'').join('');
+  assert(rendered.includes('No model section passed'));assert(rendered.includes(suggestion));
+  assert(!rendered.includes('Unverified draft text'));
+  checks.push('a source-derived check stays visible in chat when all model sections are withheld');
  }
  {
   for(const outcome of ['exhausted','recoverable','timeout']){
@@ -582,7 +613,7 @@ function setup(saved={}){
  }
  const d=setup();await d.arm();const cancelledCall=(await d.send()).find(p=>p instanceof Call);d.token.cancel();await assert.rejects(d.tool.invoke({input:cancelledCall.input},d.token.token),/cancelled/);assert(!d.calls.some(x=>x.op==='native_execute'));checks.push('already-cancelled tool invocation cannot execute');
  const refused=setup();await refused.arm();const denied=(await refused.send()).find(p=>p instanceof Call);refused.v.window.showWarningMessage=async()=>undefined;await assert.rejects(refused.tool.invoke({input:denied.input},refused.token.token),/not confirmed/);assert(!refused.calls.some(c=>c.op==='native_execute'));checks.push('programmatic action without a chat token requires explicit host confirmation');
- const e=setup();await e.commands['karma.toggleNative']();assert.deepEqual(e.provider.provideLanguageModelChatInformation(),[]);await assert.rejects(e.arm(),/Enable/);await assert.rejects(e.commands['karma.useNativeChat'](),/Enable/);checks.push('disabled provider is removed from discovery and cannot arm or select');
+ const e=setup();await e.commands['karma.toggleNative']();assert.deepEqual(await e.provider.provideLanguageModelChatInformation(),[]);await assert.rejects(e.arm(),/Enable/);await assert.rejects(e.commands['karma.useNativeChat'](),/Enable/);checks.push('disabled provider is removed from discovery and cannot arm or select');
  {
   const saved={access:{scope:'/project',id:'saved-grant',profile:'read_only'},'sutra.pendingOrchestration':{workspace:'/project',flow_id:'saved-review',state:'PAUSED',spent:{tokens:724}}};
   const control=setup(saved);await control.commands['karma.toggleNative']();
@@ -591,7 +622,7 @@ function setup(saved={}){
   await control.commands['karma.nativeControls']({id:'disable'});
   assert.equal(offered.options.title,'Sutra — off');assert(!offered.items.some(x=>x.id==='access'));
   assert.equal(control.cfg.nativeEnabled,true);assert.equal(control.controller.status().enabled,true);
-  assert.equal(control.provider.provideLanguageModelChatInformation().length,4);
+  assert.equal((await control.provider.provideLanguageModelChatInformation()).length,4);
   assert.equal(control.calls.length,0);assert.equal(control.flowRequests.length,0);
   assert(!control.uiCalls.some(x=>String(x[0]).startsWith('workbench.')),'Enable alone must keep the existing chat');
   assert.deepEqual(saved,retained,'Enable must not reset saved grants, task context or spending');

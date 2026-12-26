@@ -97,6 +97,50 @@ class SectionSynthesisTests(unittest.TestCase):
     closed = adoption.ParentSectionRecoveryTests.closed
     qualified_transport = adoption.ParentSectionRecoveryTests.qualified_transport
 
+    def test_comment_or_desired_edit_cannot_establish_the_outcome_of_a_check(self):
+        comment = '/** No longer set: strength now lives in `grade`. Kept so older saved results still read. */'
+        evidence = {'s': {'text': 'interface BandEdge {\n' + comment + '\nmodifier: string;\n}', 'path': 'rules.ts'}}
+        def eligible(version, action, anchor, observe):
+            p = {'kind': 'recommendation', 'anchor': anchor,
+                 'sentences': [{'text': row, 'sources': ['s']} for row in (action, observe)]}
+            return section_synthesis._grounded_check(p, evidence, version)
+        action = 'Check if the `modifier` field is still used in the `BandEdge` interface.'
+        observe = 'The `modifier` field should be removed from the interface. The observable value is: ' + comment
+        self.assertTrue(eligible(10, action, comment, observe))
+        self.assertFalse(eligible(11, action, comment, observe))
+        self.assertFalse(eligible(11, action, comment, 'Compare the saved value with ' + comment))
+        self.assertFalse(eligible(11, action, 'modifier', observe))
+        evidence['s'] = {'text': 'Use the modifier to load older records.', 'path': 'guide.md'}
+        self.assertFalse(eligible(11, 'Remove the modifier from the TypeScript interface.',
+                                  'Use the modifier', 'Use the modifier to check compatibility.'))
+
+    def test_copying_next_step_directions_does_not_turn_them_into_a_recommendation(self):
+        excerpt = {'e123': {'text': 'app.post("/api/compute", (req, res) => res.status(400));'}}
+        echoed = ('The draft has no verified next step. Use one cited branch, boundary or example '
+                  'to propose a check and its observable result.')
+        for followup in (False, True):
+            plan = {'version': 9, 'draft_mode': 'sectioned', 'assessment_followup': followup}
+            def reviewable(action, observe, anchor):
+                body = {'next_step': [{'action': action, 'observe': observe, 'anchor': anchor, 'source': 'e123'}]}
+                if not followup:
+                    body['findings'] = []
+                draft = ('invocation', 'receipt', {'sections': {'2': body}})
+                claims = section_synthesis._draft_items(draft, 2, plan)
+                return tuple(section_synthesis._review_indexes(claims, plan, excerpt))
+
+            self.assertEqual(reviewable(echoed, 'Return an empty list if the available source cannot ground one.',
+                                        'source'), ())
+            self.assertEqual(reviewable(echoed, 'Inspect the result of /api/compute.', '/api/compute'), ())
+            self.assertEqual(reviewable('Send invalid input to /api/compute.',
+                                        'Does the endpoint correctly validate the input and handle errors as specified?',
+                                        '/api/compute'), ())
+            self.assertEqual(reviewable('Send invalid input to /api/compute.',
+                                        'Check that the endpoint returns 400 as expected.', '/api/compute'), (0,))
+            self.assertEqual(reviewable('Send a request to /api/wrong.', 'Check the returned status code is 400.',
+                                        '/api/wrong'), ())
+            self.assertEqual(reviewable('Send a request to /api/compute.', 'Check the returned status code is 400.',
+                                        '/api/compute'), (0,))
+
     def test_proactive_prose_uses_one_draft_and_only_publishes_complete_supported_paragraphs(self):
         self.ws = self.ws.resolve()
         self.root = self.root.resolve()

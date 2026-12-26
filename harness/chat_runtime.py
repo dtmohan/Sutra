@@ -940,7 +940,7 @@ def answer(s,meta,workspace,root,request,provider=None,review_provider=None):
         from review_discovery import advance
         p['evidence_discovery_version'] = 4
         discovery = advance(s, sid, p, data, root, discoverer, real, writer_provider=provider,
-                            targeted=prose_review)
+                            targeted='questions' if prose_review else False)
         if not discovery['complete'] or (discovery.get('token_usage') or {}).get('total_calls', 0):
             # A final architect decision still ends this bridge unit. The next
             # step loads its committed completion before drafting the report.
@@ -1123,14 +1123,14 @@ _PARENT_OUTPUT_GUIDANCE = {'errors': [
 ]}
 
 
-def _parent_output_receipt(s, sid, invocation_id):
+def rejected_review_receipt(s, sid, invocation_id, role):
     row = s.db.execute(
         'SELECT i.record_json,i.digest,d.payload_json,d.payload_hash,r.record_json,r.id '
         'FROM invocations i JOIN deliveries d ON d.id=i.delivery_id '
         'JOIN invocation_receipts r ON r.invocation_id=i.id WHERE i.id=? AND i.session=?',
         (invocation_id, sid)).fetchone()
     if not row:
-        raise InvalidUpdate('Saved parent output-limit receipt is missing')
+        raise InvalidUpdate('Saved review output-limit receipt is missing')
     env_raw, env_hash, packet_raw, packet_hash, receipt_raw, receipt_id = row
     env, packet, receipt = map(json.loads, (env_raw, packet_raw, receipt_raw))
     if (sha('invocation-v1:' + env_raw) != env_hash
@@ -1139,7 +1139,7 @@ def _parent_output_receipt(s, sid, invocation_id):
             or receipt.get('payload_hash') != packet_hash or receipt.get('invocation_hash') != env_hash
             or env.get('id') != invocation_id or receipt.get('invocation_id') != invocation_id
             or env.get('session') != sid or receipt.get('session') != sid
-            or env.get('role') != 'chat_reviewer' or receipt.get('role') != 'chat_reviewer'
+            or env.get('role') != role or receipt.get('role') != role
             or receipt.get('logic_hash') != env.get('logic_hash')
             or receipt.get('contract_hash') != env.get('contract_hash')
             or receipt.get('resulting_contract_hash') != s.validation_contract(sid)['contract_hash']
@@ -1148,6 +1148,10 @@ def _parent_output_receipt(s, sid, invocation_id):
             or (receipt.get('admission') or {}).get('admitted') is not False):
         raise InvalidUpdate('Saved parent result is not a verified rejected receipt')
     return env, packet, receipt, receipt_id
+
+
+def _parent_output_receipt(s, sid, invocation_id):
+    return rejected_review_receipt(s, sid, invocation_id, 'chat_reviewer')
 
 
 def _check_compact_output(s, sid, packet):

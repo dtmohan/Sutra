@@ -14,11 +14,12 @@ const runtimeSettings=new Map();
 const inputValues=[],openedDocuments=[];
 const repoAllocation={source_bytes:1024000000};
 let userAllocation,provider,panel,holdDashboard=false,pendingDashboard,bridgeCount=0,dashboardSpawns=0,requestSpawns=0;
-let nativeRequest,nativeStatus,nativeConfigureModels,architectureDispatch,fixtureCatalog,allowModelSave=false,warningChoice;
+let nativeRequest,nativeStatus,nativeConfigureModels,hostModelMetadata,architectureDispatch,fixtureCatalog,allowModelSave=false,warningChoice;
 const nativeProvider={mappingCoverageText:require('../native_provider').mappingCoverageText,install(_vscode,_context,deps){
  nativeRequest=deps.request;
  nativeStatus=deps.onStatus;
  nativeConfigureModels=deps.configureModels;
+ hostModelMetadata={prepare:deps.prepareHostModelCatalog,limits:deps.modelContextLimits};
  return {status:()=>({working:false}),permissionEvidence:()=>undefined,publish(){},dispose(){}};
 }};
 let state={contract:{contract_hash:'fixture-contract',contract:{constraints:{}}},calibration:{binding:{hash:'fixture-calibration'}},session:'fixture',model:'fixture-model',report:'architecture v1',api:{report:'API v1'}};
@@ -94,8 +95,18 @@ const vscode={
   createWebviewPanel(){panel={visible:true,reveal(){},onDidDispose(){return disposable();},webview:{postMessage(m){panelMessages.push(m);},asWebviewUri:u=>u,onDidReceiveMessage(cb){this.receive=cb;return disposable();}}};return panel;}},
  lm:{registerTool(n,t){tools.set(n,t);return disposable();}},LanguageModelToolResult:class{constructor(content){this.content=content;}},LanguageModelTextPart:class{constructor(value){this.value=value;}}
 };
+const catalogReads=[];
+const execFile=()=>{throw Error('Unexpected process launch in host test');};
+execFile[require('node:util').promisify.custom]=async (python,args,options)=>{
+ assert.deepEqual(Array.from(args),['-B',path.join(root,'harness','model_catalog.py')]);
+ catalogReads.push({python,options});
+ return {stdout:JSON.stringify({models:[
+  {name:tierModels.low,eligible:true,context_tokens:16384},
+  {name:tierModels.high,eligible:false,context_tokens:65536}
+ ]})};
+};
 const moduleFixture={exports:{}};
-const context={module:moduleFixture,exports:moduleFixture.exports,require:n=>n==='vscode'?vscode:n==='node:child_process'?{spawn}:n==='./coordinator_client'?{CoordinatorClient:CoordinatorFixture}:n==='./model_activity'?require('../model_activity'):n==='./media/token_usage'?require('../media/token_usage'):n==='./usage_view'?require('../usage_view'):n==='./diagram_view'?require('../diagram_view'):n==='./model_selection'?require('../model_selection'):n==='./strata_startup'?require('../strata_startup'):n==='./strata_management'?require('../strata_management'):n==='./engine_management'?{create:()=>({command:async()=>({ok:true,models:[],environment_ready:false,running:false})})}:n==='./strata_setup'?require('../strata_setup'):n==='./bridge_worker'?require('../bridge_worker'):n==='./capabilities'?require('../capabilities'):n==='./native_provider'?nativeProvider:n==='./workspace_authorization'?require('../workspace_authorization'):require(n),process,Buffer,console,queueMicrotask,structuredClone,
+const context={module:moduleFixture,exports:moduleFixture.exports,require:n=>n==='vscode'?vscode:n==='node:child_process'?{spawn,execFile}:n==='./coordinator_client'?{CoordinatorClient:CoordinatorFixture}:n==='./model_activity'?require('../model_activity'):n==='./media/token_usage'?require('../media/token_usage'):n==='./usage_view'?require('../usage_view'):n==='./diagram_view'?require('../diagram_view'):n==='./model_selection'?require('../model_selection'):n==='./strata_startup'?require('../strata_startup'):n==='./strata_management'?require('../strata_management'):n==='./engine_management'?{create:()=>({command:async()=>({ok:true,models:[],environment_ready:false,running:false})})}:n==='./strata_setup'?require('../strata_setup'):n==='./bridge_worker'?require('../bridge_worker'):n==='./capabilities'?require('../capabilities'):n==='./native_provider'?nativeProvider:n==='./workspace_authorization'?require('../workspace_authorization'):require(n),process,Buffer,console,queueMicrotask,structuredClone,
  setInterval:fn=>{intervals.push(fn);return fn;},clearInterval(){},setTimeout:(fn,ms)=>{timers.push({fn,ms});return fn;},clearTimeout(){}};
 context.process={...process,env:{...process.env,SUTRA_WORKSPACE_ALLOCATION:'{"tokens":999999}',SUTRA_ENGINE_APPROVALS:JSON.stringify({'sutra:engine/inherited':'f'.repeat(64)}),SUTRA_REMOTE_REGISTRY:path.join(tmp,'inherited-remote.json'),SUTRA_REMOTE_MODELS:'["sutra:remote/inherited"]',SUTRA_EXPANDED_REVIEW_CONTEXT_MODELS:'["sutra:remote/inherited"]'}};
 vm.runInNewContext(fs.readFileSync(path.join(root,'extension.js'),'utf8'),context,{filename:'extension.js'});
@@ -290,6 +301,12 @@ const subscriptions=[];
  for(const name of ['importCalibration','selectCalibrations','revokeCalibration','evaluateCalibration'])assert(pkg.contributes.commands.some(c=>c.command==='karma.'+name));
  vscode.lm.registerLanguageModelChatProvider=()=>disposable();
  moduleFixture.exports.activate({subscriptions,extensionPath:root,globalStorageUri:uri(tmp),extension:{packageJSON:{version:'0.18.0'}}});
+ const beforeCatalog=requests.length;
+ await Promise.all([hostModelMetadata.prepare(),hostModelMetadata.prepare()]);
+ await hostModelMetadata.prepare();
+ assert.equal(catalogReads.length,1,'Overlapping and subsequent host model lookups must share one cold observation');
+ assert.deepEqual(Object.entries(hostModelMetadata.limits()),[[tierModels.low,16384]]);
+ assert.equal(requests.length,beforeCatalog,'Host sizing cannot consume the runner or dispatch an inference request');
  nativeStatus({enabled:false,label:'Sutra: off',explanation:'Sutra is off.',reason:'Saved setting.'});
  const sutraStatus=statusItems.find(i=>i.command==='karma.nativeControls');
  assert(sutraStatus,'The primary status item must open quick controls');

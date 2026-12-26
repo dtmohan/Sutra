@@ -1171,7 +1171,12 @@ function install(vscode,context,deps){
     }
   };
   const provider={onDidChangeLanguageModelChatInformation:changed.event,
-    provideLanguageModelChatInformation:modelInformation,
+    async provideLanguageModelChatInformation(){
+      if(enabled())await deps.prepareHostModelCatalog?.();
+      const models=modelInformation();
+      publishedModelInformation=JSON.stringify(models);
+      return models;
+    },
     provideTokenCount(model,input,token){if(token?.isCancellationRequested)throw new Error('Token count cancelled.');return hostTokens.count(input);},
     async provideLanguageModelChatResponse(model,messages,options,progress,token){
       if(isCompaction(vscode,messages)){
@@ -1914,6 +1919,9 @@ function install(vscode,context,deps){
             progress.report(new vscode.LanguageModelTextPart(body+recovery));
           }else{
             progress.report(new vscode.LanguageModelTextPart('Sutra withheld the response: '+r.admission.errors.join('; ')));
+            const suggestion=data.suggested_verification;
+            if(suggestion?.authority==='host_source_check'&&typeof suggestion.markdown==='string')
+              progress.report(new vscode.LanguageModelTextPart('\n\n'+suggestion.markdown));
           }
           publish();return;
         }

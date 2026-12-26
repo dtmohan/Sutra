@@ -476,6 +476,8 @@ def build(system, payload, schema, *, packing=None):
                     'pages': copy.deepcopy(payload['discovery_memory_pages'])}
             if payload.get('discovery_progress_version') == 1:
                 body.update(select(payload, ('supplied_source_progress',)))
+            if payload.get('discovery_question_version') == 1:
+                body['visible_call_targets'] = payload['visible_call_targets']
             if payload.get('discovery_control_version') == 1 and payload.get('host_feedback'):
                 body['host_feedback'] = copy.deepcopy(payload['host_feedback'])
             if payload.get('active_source_page'):
@@ -688,6 +690,14 @@ def build(system, payload, schema, *, packing=None):
                     wire_system += (' Search returns at most five literal-match snippets. A truncated global search may '
                                     'omit matches in later files. Search a known file directly when appropriate, then read '
                                     'the returned source line to inspect its body. A snippet is not a complete source page.')
+        if selection_only and payload.get('discovery_question_version') == 1:
+            wire_system = ARCHITECT_TOOL_PROMPT_V1 + (
+                ' Ask what is still unknown that could change your explanation or next step. Put that question '
+                'in remaining and select the read or scoped literal search that can answer it. '
+                'visible_call_targets gives mapped definition addresses for calls in the delivered source, '
+                'including calls within the same file. A call site alone cannot establish the behavior of a '
+                'callee or all of its branches. When the answer is supported, select report. If further '
+                'reading cannot resolve a question, preserve it in remaining and finish.')
         if role == 'review_reader' and payload.get('parent_context_version') == 3:
             wire_system += (' Prefer the supplied function start lines that expose caller and callee operations. '
                             'Use line 1 only when module initialization itself is the missing evidence.')

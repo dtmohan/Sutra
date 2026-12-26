@@ -7,10 +7,15 @@ without calling Ollama. The next real request validates that pointer and its
 ancestry. Missing checkpoints are reported; unrelated chats are never used as a
 fallback. Recognition still depends on the host's summary-request format.
 
-The VS Code token-count callback uses an offline cl100k estimate with 15% headroom,
-rather than the old UTF-8 byte count. This is approximate for Qwen. The advertised
-host input window remains 64,000 tokens. Host chat sizing, actual Ollama counts,
-and conservative backend allocation charges are three different quantities.
+Sutra estimates VS Code prompt tokens locally with cl100k and adds 15% headroom
+for tokenizer differences. Before publishing the first model list after startup
+or reload, it reads metadata for the configured models. Each tier advertises up
+to 32,768 total tokens. Auto uses the smallest baseline among the configured
+tiers. Unknown capacity uses 8,192 total tokens. Sutra reserves one eighth of
+the window for output, up to 4,096 tokens, leaving 28,672 input tokens at the
+32,768 baseline or 7,168 at the fallback. VS Code includes tool definitions and
+instructions when sizing a chat. The inference gateway separately checks the
+actual model allocation and charges its own budget for each call.
 
 ## Model-aware conversation memory
 

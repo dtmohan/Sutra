@@ -70,6 +70,28 @@ def history(s, sid, key):
     return result
 
 
+def _reasoning_repair(s, sid, failed, model, reasoning, reserve):
+    """Lower Adaptive on the same frontier only after a measured exhausted generation."""
+    if reasoning['preference'] != 'adaptive' or len(reasoning['capabilities']['values']) == 0:
+        return None
+    from chat_runtime import rejected_review_receipt
+    for iid, prior, failure in reversed(failed):
+        if (failure.get('failure_kind') != 'output_limit' or failure.get('proposal') is not None
+                or (failure.get('token_usage') or {}).get('output_tokens') != reserve
+                or prior.get('discovery_question_version') != 1):
+            continue
+        control = prior.get('reasoning') or {}
+        if (control.get('preference') != 'adaptive' or control.get('step') != 1
+                or control.get('capabilities') != reasoning['capabilities']):
+            continue
+        env, delivered, record, digest = rejected_review_receipt(s, sid, iid, 'architect')
+        if delivered != prior or record != failure:
+            raise InvalidUpdate('Discovery reasoning repair differs from its checked outcome')
+        if env['model'] == model and env['budget_profile']['response_reserve'] == reserve:
+            return {'invocation': iid, 'receipt': digest, 'model': model}
+    return None
+
+
 def _accepted(s, sid, records):
     accepted = []; previous = None
     for iid, packet, receipt in records:
@@ -131,7 +153,7 @@ def _target_plan(s, sid, key):
     if row[4] != sha(canonical(list(row[:4]))):
         raise InvalidUpdate('Targeted discovery plan receipt changed')
     plan = json.loads(row[2])
-    if type(plan.get('version')) is not int or plan['version'] not in (1, 2, 3, 4):
+    if type(plan.get('version')) is not int or plan['version'] not in (1, 2, 3, 4, 5):
         raise InvalidUpdate('Unsupported targeted discovery plan version')
     return plan
 
@@ -233,21 +255,26 @@ def _target_reason(skipped):
 def _completed_target_reads(s, sid, owner, key, reason):
     plan = _target_plan(s, sid, key)
     receipts, skipped, remaining = _target_progress(s, sid, owner, plan)
-    if plan and plan['version'] >= 2 and (remaining is not None or reason != _target_reason(skipped)):
+    if plan and plan['version'] >= 2 and (remaining is not None or
+            (plan['version'] < 5 and reason != _target_reason(skipped))):
         raise InvalidUpdate('Completed targeted discovery lost its read or skip receipts')
     return receipts, skipped
 
 
-def _advance_targets(s, sid, p, key, owner, data, root, real, accepted, model_receipts):
+def _advance_targets(s, sid, p, key, owner, data, root, real, accepted, model_receipts, *, questions=False):
     plan = _target_plan(s, sid, key)
     if plan is None:
         from review_source_targets import select
-        plan = {'version': TARGET_PLAN_VERSION, 'session': sid, 'key': key, 'owner': owner['id'],
-                'reads': select(data, review_catalog(s, sid, p), p['request'], version=TARGET_PLAN_VERSION)}
+        version = 5 if questions else TARGET_PLAN_VERSION
+        planning = dict(p, discovery_question_version=1) if questions else p
+        plan = {'version': version, 'session': sid, 'key': key, 'owner': owner['id'],
+                'reads': select(data, review_catalog(s, sid, planning), p['request'], version=version)}
         with s.db:
             s._audit('PARENT_DISCOVERY_TARGETS', plan)
     receipts, skipped, index = _target_progress(s, sid, owner, plan)
     if index is None:
+        if plan['version'] >= 5:
+            return None  # The architect may investigate remaining gaps from the verified seed reads.
         return _finish(s, sid, p, key, accepted, receipts + model_receipts, _target_reason(skipped),
                        skipped_targets=skipped)
     read = plan['reads'][index]
@@ -268,7 +295,7 @@ def _advance_targets(s, sid, p, key, owner, data, root, real, accepted, model_re
         skipped.append(_skipped_target(s, sid, plan, index))
     else:
         receipts.append(receipt)
-    if index + 1 == len(plan['reads']):
+    if plan['version'] < 5 and index + 1 == len(plan['reads']):
         return _finish(s, sid, p, key, accepted, receipts + model_receipts, _target_reason(skipped),
                        skipped_targets=skipped)
     return {'complete': False, 'checkpoint': _state(key, accepted, receipts + model_receipts,
@@ -612,7 +639,7 @@ def memory_directory(sid, key):
             'label': label, 'work': work}
 
 
-def _memory_graph(sid, key, accepted, receipts):
+def _memory_graph(sid, key, accepted, receipts, seed_ids=frozenset()):
     """Address the verified journal, without turning its notes into authority."""
     directory = memory_directory(sid, key)
     pages, parents, work = (directory[k] for k in ('pages', 'parents', 'work'))
@@ -627,7 +654,7 @@ def _memory_graph(sid, key, accepted, receipts):
         note_links.append({'label': label(str(ordinal + 1) + ': ' + note['summary']), 'ref': ref})
     source_links = []
     for record in receipts:
-        if record['operation'].get('invocation_id') not in note_refs:
+        if record['operation'].get('invocation_id') not in note_refs and record['id'] not in seed_ids:
             raise InvalidUpdate('Working-memory source receipt is outside its accepted journal')
         groups = {}
         for entry in record['result'].get('excerpts', []):
@@ -665,7 +692,7 @@ def _memory_graph(sid, key, accepted, receipts):
     if len(canonical(pages[root]).encode()) > 512:
         raise ContextBudgetExceeded('The mandatory working-memory root cannot fit its page')
     return {'root': root, 'pages': pages, 'parents': parents, 'note_refs': note_refs,
-            'source_refs': source_refs, 'work': work, 'resolved_prefixes': {}}
+            'source_refs': source_refs, 'work': work, 'resolved_prefixes': {}, 'seed_ids': seed_ids}
 
 
 def _memory_resolve(graph, ref, sid, key, accepted, receipts):
@@ -679,7 +706,8 @@ def _memory_resolve(graph, ref, sid, key, accepted, receipts):
         if count not in graph['resolved_prefixes']:
             ids = {iid for iid, _, _ in accepted[:count]}
             prior = _memory_graph(sid, key, accepted[:count],
-                [r for r in receipts if r['operation'].get('invocation_id') in ids])
+                [r for r in receipts if r['operation'].get('invocation_id') in ids or r['id'] in graph['seed_ids']],
+                graph['seed_ids'])
             if prior['root'] != packet['discovery_memory_root']['ref']:
                 raise InvalidUpdate('Historical working-memory directory changed')
             graph['resolved_prefixes'][count] = prior
@@ -743,8 +771,8 @@ def _memory_selection(packet, accepted, graph, sid, key, receipts):
     return note_ids, sorted(selected, key=lambda ref: (depth(ref), ref))
 
 
-def _bind_memory(packet, sid, key, accepted, receipts):
-    graph = _memory_graph(sid, key, accepted, receipts)
+def _bind_memory(packet, sid, key, accepted, receipts, seeds=()):
+    graph = _memory_graph(sid, key, accepted, receipts, frozenset(r['id'] for r in seeds))
     note_ids, selected = _memory_selection(packet, accepted, graph, sid, key, receipts)
     packet['discovery_memory_root'] = copy.deepcopy(graph['pages'][graph['root']])
     packet['discovery_memory_pages'] = [copy.deepcopy(graph['pages'][ref]) for ref in selected
@@ -755,13 +783,12 @@ def _bind_memory(packet, sid, key, accepted, receipts):
     packet['discovery_notes_start'] = 0
 
 
-def _check_memory(s, sid, packet, accepted):
-    receipts = _tool_receipts(s, sid, accepted)
+def _check_memory(s, sid, packet, accepted, receipts, seeds=()):
     # Even an evicted page's index must refer to current in-scope receipts.
     # Lookup addresses never bypass repository freshness or task permissions.
     _entries(s, sid, packet['workspace'], receipts)
     expected = copy.deepcopy(packet)
-    _bind_memory(expected, sid, packet['discovery_key'], accepted, receipts)
+    _bind_memory(expected, sid, packet['discovery_key'], accepted, receipts, seeds)
     for name in ('discovery_memory_root', 'discovery_memory_pages', 'discovery_memory_note_ids',
                  'discovery_notes_unverified', 'discovery_notes_start'):
         if canonical(packet.get(name)) != canonical(expected.get(name)):
@@ -909,6 +936,9 @@ def _coverage(s, sid, p, accepted, receipts, reason):
 
 
 def _finish(s, sid, p, key, accepted, receipts, reason, *, control=None, skipped_targets=()):
+    plan = _target_plan(s, sid, key)
+    if plan and plan['version'] >= 5:
+        _, skipped_targets, _ = _target_progress(s, sid, machine.node(s, p['discovery_owner']), plan)
     checkpoint = _state(key, accepted, receipts, complete=True, reason=reason, control=control,
                         skipped_targets=skipped_targets)
     p['evidence_discovery'] = checkpoint
@@ -1019,7 +1049,27 @@ def check_request(s, sid, p):
     if p.get('discovery_previous') != previous or p.get('derived_from') != ([previous] if previous else []):
         raise InvalidUpdate('Evidence discovery previous checkpoint changed')
     from discovery_control import check as check_control, validate_envelope
-    check_control(sid, p, key, _tool_receipts(s, sid, accepted), accepted)
+    plan = _target_plan(s, sid, key)
+    questions = bool(plan and plan['version'] >= 5)
+    if p.get('discovery_question_version') != (1 if questions else None):
+        raise InvalidUpdate('Discovery question profile differs from its source plan')
+    repair = p.get('discovery_reasoning_repair')
+    if repair is not None:
+        if not questions or not isinstance(repair, dict) or not isinstance(repair.get('model'), str):
+            raise InvalidUpdate('Invalid discovery reasoning repair')
+        failed = [r for r in history(s, sid, key) if r[2]['status'] != 'accepted'
+                  and r[1].get('discovery_previous') == previous]
+        expected = _reasoning_repair(s, sid, failed, repair['model'], p['reasoning'],
+                                     p['memory_budget']['response_reserve'])
+        if repair != expected:
+            raise InvalidUpdate('Discovery reasoning repair requires its own measured output-limit receipt')
+    current_receipts = _tool_receipts(s, sid, accepted)
+    if questions:
+        seeds, _, remaining = _target_progress(s, sid, owner, plan)
+        if remaining is not None:
+            raise InvalidUpdate('Discovery question requires completed seed reads')
+        current_receipts = seeds + current_receipts
+    check_control(sid, p, key, current_receipts, accepted)
     original = next((packet['discovery_envelope'] for _, packet, _ in history(s, sid, key)
                      if packet.get('discovery_envelope') is not None), None)
     if original is not None and p.get('discovery_envelope') != original:
@@ -1031,7 +1081,7 @@ def check_request(s, sid, p):
                 or type(p.get('discovery_selection_version')) is not int
                 or p['discovery_selection_version'] != 3):
             raise InvalidUpdate('Unsupported discovery working-memory profile')
-        _check_memory(s, sid, p, accepted)
+        _check_memory(s, sid, p, accepted, current_receipts, seeds if questions else ())
     else:
         if any(name in p for name in ('discovery_memory_root', 'discovery_memory_pages', 'discovery_memory_note_ids')):
             raise InvalidUpdate('Discovery working-memory journal requires its profile')
@@ -1056,6 +1106,12 @@ def check_request(s, sid, p):
     if type(initial) is not int or not 64 <= initial <= 65536:
         raise InvalidUpdate('Invalid discovery initial source allocation')
     data = load_partition(s, sid, p['workspace'], p['snapshot_receipts'], p['snapshot_owner'])
+    if questions:
+        from review_source_targets import visible_call_targets
+        if p.get('visible_call_targets') != visible_call_targets(data, p['evidence'], names):
+            raise InvalidUpdate('Discovery question call addresses differ from the supplied source')
+    elif 'visible_call_targets' in p:
+        raise InvalidUpdate('Discovery call addresses require a question profile')
     if p.get('initial_excerpts') != excerpts(data['sources'], p['request'], initial,
                                            data['graph'], whole_lines=True, recipe_version=3):
         raise InvalidUpdate('Discovery initial source snapshot changed')
@@ -1077,7 +1133,7 @@ def check_request(s, sid, p):
         if type(progress_bytes) is not int or not 512 <= progress_bytes <= 2048:
             raise InvalidUpdate('Invalid supplied source progress allocation')
         expected = supplied_source_progress(s, sid, p['workspace'],
-            _tool_receipts(s, sid, accepted), accepted, progress_bytes)
+            current_receipts, accepted, progress_bytes)
         if p.get('supplied_source_progress') != expected:
             raise InvalidUpdate('Previously supplied source progress changed')
     elif any(key in p for key in ('discovery_progress_bytes', 'supplied_source_progress')):
@@ -1102,7 +1158,6 @@ def check_request(s, sid, p):
             toc_bytes = p.get('discovery_page_toc_bytes')
             if type(toc_bytes) is not int or not 512 <= toc_bytes <= 2048:
                 raise InvalidUpdate('Invalid discovery prior source page allocation')
-            current_receipts = _tool_receipts(s, sid, accepted)
             older, active, units, pages = _page_working_set(s, sid, p['workspace'], current_receipts, accepted)
             saved = p.get('active_source_page')
             if active is None:
@@ -1142,6 +1197,9 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
     records = history(s, sid, key)
     accepted = _accepted(s, sid, records)
     receipts = _tool_receipts(s, sid, accepted)
+    plan = _target_plan(s, sid, key)
+    if (plan and plan['version'] >= 5) or (not plan and not records and targeted == 'questions'):
+        p['discovery_question_version'] = 1
     terminal = s.db.execute("SELECT payload_json FROM page_audit WHERE event='PARENT_DISCOVERY_CHECKPOINT' "
         "AND json_extract(payload_json,'$.checkpoint.key')=? ORDER BY seq DESC LIMIT 1", (key,)).fetchone()
     if terminal:
@@ -1153,6 +1211,16 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
             raise InvalidUpdate('Completed discovery history changed')
         return _finish(s, sid, p, key, accepted, receipts, checkpoint['stop_reason'],
                        control=checkpoint.get('governor_stop'), skipped_targets=skipped)
+    seeds, skipped = [], []
+    if (targeted and not records) or plan:
+        step = _advance_targets(s, sid, p, key, owner, data, root, real, accepted, receipts,
+                                questions=targeted == 'questions')
+        if step is not None:
+            return step
+        plan = plan or _target_plan(s, sid, key)
+        seeds, skipped, _ = _target_progress(s, sid, owner, plan)
+        receipts = seeds + receipts
+
     # Recover the accepted-decision -> repository-effect gap before any new call.
     missing = [(iid, packet, proposal) for iid, packet, proposal in accepted
                if proposal['tool']['kind'] in ('read', 'search', 'list')
@@ -1167,19 +1235,28 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
                 request_id=_request_id(iid), resource_check=real,
                 read_profile=decision.get('read_profile') if tool['kind'] == 'read' else None)
         except (BudgetStop, machine.OrchestrationStop):
-            if decision.get('discovery_selection_version') in (1, 2, 3): raise
+            if not plan and decision.get('discovery_selection_version') in (1, 2, 3): raise
             return _finish(s, sid, p, key, accepted, receipts, 'budget_boundary')
         except repo.SourceReadLimitExceeded:
             return _finish(s, sid, p, key, accepted, receipts, 'operation_failed')
-        receipts = _tool_receipts(s, sid, accepted)
+        receipts = seeds + _tool_receipts(s, sid, accepted)
         if receipt['result']['status'] != 'ok':
             return _finish(s, sid, p, key, accepted, receipts, 'operation_failed')
-        return {'complete': False, 'checkpoint': _state(key, accepted, receipts), 'token_usage': None, 'result': None}
+        return {'complete': False, 'checkpoint': _state(key, accepted, receipts, skipped_targets=skipped), 'token_usage': None, 'result': None}
     if accepted and accepted[-1][2]['tool']['kind'] in ('report', 'clarify'):
         return _finish(s, sid, p, key, accepted, receipts,
                        'evidence_complete' if accepted[-1][2]['tool']['kind'] == 'report' else 'clarification')
-    if (targeted and not records) or _target_plan(s, sid, key):
-        return _advance_targets(s, sid, p, key, owner, data, root, real, accepted, receipts)
+    questions = bool(plan and plan['version'] >= 5)
+    if questions:
+        from section_synthesis import OUTLINE
+        from review_budget import decision
+        # Protect one writing and one checking call per section. Actual sentence
+        # checks can consume more; this is a floor, not a new task reservation.
+        cost = {'calls': 1 + 2 * len(OUTLINE), 'operations': 1}
+        frames = machine.gates(s, owner['id'], cost)
+        task_gate = decision(s, sid, cost)
+        if any(f['decision'] != 'ALLOW' for f in frames + ([task_gate] if task_gate else [])):
+            return _finish(s, sid, p, key, accepted, receipts, 'question_report_holdback')
     previous = accepted[-1][0] if accepted else None
     failed = [r for r in history(s, sid, key) if r[2]['status'] != 'accepted'
               and r[1].get('discovery_previous') == previous]
@@ -1224,6 +1301,8 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
             workspace_map=overview(data, min(8192, max(512, provider.budget.input_limit // 8)), p['request'], version=3),
             evidence=_entries(s, sid, p['workspace'], receipts), discovery_notes_unverified=_notes(accepted),
             discovery_notes_start=0)
+        if questions:
+            packet['discovery_question_version'] = 1
         if SELECTION_VERSION == 3:
             packet.update(discovery_note_version=2, discovery_tool_prompt_version=1, discovery_progress_version=1,
                           discovery_progress_bytes=1024)
@@ -1235,6 +1314,8 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
             if REASONING_VERSION == 1:
                 packet['discovery_reasoning_version'] = 1
         packet['initial_excerpt_bytes'] = max(64, min(65536, provider.budget.input_limit // 4))
+        if questions:
+            packet['initial_excerpt_bytes'] = min(1024, packet['initial_excerpt_bytes'])
         packet['initial_excerpts'] = excerpts(data['sources'], p['request'], packet['initial_excerpt_bytes'],
                                                data['graph'], whole_lines=True, recipe_version=3)
         if p.get('child_results'):
@@ -1258,7 +1339,7 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
             packet['discovery_page_toc_bytes'] = 2048
             packet['source_page_toc'] = _page_toc(pages, packet['discovery_page_toc_bytes'])
             if packet.get('discovery_memory_version') == 1:
-                _bind_memory(packet, sid, key, accepted, receipts)
+                _bind_memory(packet, sid, key, accepted, receipts, seeds)
             if packet.get('discovery_source_recall_version') == 1:
                 packet['discovery_source_recall'], recalled = _source_recall(packet, accepted,
                     _entries(s, sid, p['workspace'], receipts), prefix)
@@ -1271,7 +1352,15 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
             attach(sid, p, packet, key, receipts, accepted)
         from review_reasoning import bind
         bind(provider, packet, bounded_selection=True)
+        if questions and failed and packet['reasoning']['step'] == 1:
+            repair = _reasoning_repair(s, sid, failed, provider.model, packet['reasoning'],
+                                       provider.budget.response_reserve)
+            if repair:
+                packet['discovery_reasoning_repair'] = repair
         while True:
+            if questions:
+                from review_source_targets import visible_call_targets
+                packet['visible_call_targets'] = visible_call_targets(data, packet['evidence'], names)
             if packet.get('discovery_reasoning_version') == 1:
                 bind(provider, packet, bounded_selection=True)
             packet['source_paths'] = sorted({e['path'] for e in packet['evidence']})
@@ -1386,7 +1475,7 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
         usage = result.get('token_usage')
         if not result['admission']['admitted']:
             s.event(run, 'FIN', {'reason': 'discovery_proposal_withheld'})
-            return {'complete': False, 'checkpoint': _state(key, accepted, receipts), 'token_usage': usage, 'result': result}
+            return {'complete': False, 'checkpoint': _state(key, accepted, receipts, skipped_targets=skipped), 'token_usage': usage, 'result': result}
         s.event(run, 'ALLOW', {'reason': 'discovery_decision', 'invocation_id': result['invocation_id']})
         # A durable break after the decision prevents multiple expensive calls
         # in one bridge request. The next step recovers/executes this exact tool.
@@ -1399,22 +1488,22 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
                     request_id=_request_id(result['invocation_id']), resource_check=real,
                     read_profile=packet.get('read_profile') if tool['kind'] == 'read' else None)
             except (BudgetStop, machine.OrchestrationStop):
-                if packet.get('discovery_selection_version') in (1, 2, 3): raise
+                if not questions and packet.get('discovery_selection_version') in (1, 2, 3): raise
                 finished = _finish(s, sid, p, key, accepted, receipts, 'budget_boundary')
                 finished.update(token_usage=usage, result=result); return finished
             except repo.SourceReadLimitExceeded:
                 finished = _finish(s, sid, p, key, accepted, receipts, 'operation_failed')
                 finished.update(token_usage=usage, result=result); return finished
-            receipts = _tool_receipts(s, sid, accepted)
+            receipts = seeds + _tool_receipts(s, sid, accepted)
             if receipt['result']['status'] != 'ok':
                 finished = _finish(s, sid, p, key, accepted, receipts, 'operation_failed')
                 finished.update(token_usage=usage, result=result); return finished
-            return {'complete': False, 'checkpoint': _state(key, accepted, receipts), 'token_usage': usage, 'result': result}
+            return {'complete': False, 'checkpoint': _state(key, accepted, receipts, skipped_targets=skipped), 'token_usage': usage, 'result': result}
         finished = _finish(s, sid, p, key, accepted, receipts,
             'evidence_complete' if tool['kind'] == 'report' else 'clarification')
         finished.update(token_usage=usage, result=result); return finished
     except ContextBudgetExceeded:
-        if p.get('discovery_selection_version') == 3: raise
+        if not questions and p.get('discovery_selection_version') == 3: raise
         return _finish(s, sid, p, key, accepted, receipts, 'budget_boundary')
     finally:
         provider.budget = old_budget

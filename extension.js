@@ -338,7 +338,25 @@ function activate(context) {
     return {reportUri:reportUri.toString(),sourceUri:sourceUri.toString()};
   }
   function modelSettings(){return vscode.workspace.getConfiguration('karma').get('models',{low:'',mid:'',high:''});}
-  let modelCatalog;
+  let modelCatalog, initialModelCatalog;
+  async function readHostModelCatalog(){
+    const config=vscode.workspace.getConfiguration('karma');
+    const python=config.inspect?.('pythonPath')?.globalValue||(process.platform==='win32'?'python':'python3');
+    // Host prompt sizing can precede the first Sutra turn, including on reload.
+    // Read metadata independently of any running or reconnecting workspace job.
+    const {stdout}=await require('node:util').promisify(execFile)(python,
+      ['-B',path.join(context.extensionPath,'harness','model_catalog.py')],
+      {timeout:8000,maxBuffer:2*1024*1024,env:{...process.env,...runtimeEnvironment(''),KARMA_NODE:process.execPath,ELECTRON_RUN_AS_NODE:'1'}});
+    const catalog=JSON.parse(stdout);
+    if(!Array.isArray(catalog.models))throw new Error('Invalid model catalog');
+    modelCatalog??=catalog;
+  }
+  function prepareHostModelCatalog(){
+    const models=modelSettings();
+    if(modelCatalog||!FIXED_TIERS.some(tier=>models[tier]))return;
+    initialModelCatalog??=readHostModelCatalog().catch(error=>output.appendLine('Initial chat model metadata unavailable: '+error.message));
+    return initialModelCatalog;
+  }
   function publishSettings(){
     nativeController?.modelCatalogChanged?.();
     nativeController?.publish();
@@ -1061,7 +1079,7 @@ function activate(context) {
       ackRequest:ticket=>coordinator().ack(ticket),cancelRequest:ticket=>coordinator().cancel(ticket),
       cancelWorkspaceRequests:()=>coordinator().cancelAll(),
       approveCapability:(p,t)=>toolController.approve(p,t),capabilityReport:capabilityUI.report,
-      activityLink:event=>usage?.activityLink(event),modelSettings,
+      activityLink:event=>usage?.activityLink(event),modelSettings,prepareHostModelCatalog,
       modelContextLimits:()=>Object.fromEntries((modelCatalog?.models||[]).filter(row=>row.eligible===true).map(row=>[row.name,row.context_tokens])),
       configureModels:(force,t,options)=>configureModels(force,t,true,options),simpleChat,publishReview,
       async presentReview(data){await diagrams.openReview(data);},

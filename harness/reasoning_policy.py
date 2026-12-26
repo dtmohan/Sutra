@@ -147,6 +147,9 @@ def check_provider(provider, payload, fresh=False):
     if plan is None:
         return
     validate(plan)
+    repair = payload.get('discovery_reasoning_repair')
+    if repair is not None and (not isinstance(repair, dict) or repair.get('model') != provider.model):
+        raise InvalidUpdate('Discovery reasoning repair belongs to another model')
     info = getattr(provider, 'context_metadata', {})
     if fresh:
         metadata = getattr(provider, 'fresh_context_metadata', None)
