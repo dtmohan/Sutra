@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import time
 
 from context_manager import InvalidUpdate, canonical
@@ -23,6 +24,8 @@ PROFILE = 'runtime-memory-v1'
 GIB = 1024 ** 3
 HEADROOM = 4 * GIB
 MAX_RECOVERY_SECONDS = 3
+# The near-reserve Mac traces showed reclamation between samples 0.24–0.36 s apart.
+MAC_RECLAIM_SAMPLE_SECONDS = 0.4
 LOW_CHAT_KEEP_ALIVE_SECONDS = 60
 LOW_CHAT_MAX_WEIGHTS = 4 * GIB
 LOW_CHAT_MAX_CONTEXT = 32768
@@ -279,12 +282,70 @@ def fresh_resources(root):
         time.sleep(.1)
 
 
+def _native_mac_sample(hardware):
+    sample = hardware.get('sample') or {}
+    if (sys.platform == 'darwin' and hardware.get('admitted') is True
+            and sample.get('profile') != 'portable-memory-v1'
+            and sample.get('memory_pressure_raw') == 1 and sample.get('thermal_state') in (0, 1)
+            and 'free_bytes' in sample and 'inactive_bytes' in sample
+            and isinstance(sample.get('wall_time'), (float, int)) and sample['wall_time'] > 0):
+        return sample
+    return None
+
+
+def recheck_mac_capacity(root, hardware, decision):
+    """Confirm a recoverable Mac capacity miss with one independent measurement."""
+    if decision != 'BRIDGE':
+        return None
+    first = _native_mac_sample(hardware)
+    if first is None:
+        return None
+    from monitoring import require_resources, ResourceWait
+    # Old streaming observations have already had their settling interval.
+    delay = first['wall_time'] + MAC_RECLAIM_SAMPLE_SECONDS - time.time()
+    if delay > 0:
+        time.sleep(min(delay, MAC_RECLAIM_SAMPLE_SECONDS))
+    cutoff = max(time.time(), first['wall_time'])
+    second = require_resources(root, newer_than=cutoff)
+    sample = _native_mac_sample(second)
+    if sample is None or sample['wall_time'] <= cutoff:
+        raise ResourceWait({'available': False, 'admitted': False, 'decision': None,
+                            'blocker': 'measurement_unavailable',
+                            'reason': 'A fresh native Mac memory measurement is required to confirm model capacity.'})
+    return second
+
+
+def capacity_observation(hardware, allocation, increment):
+    return {'sample_at': hardware['sample']['wall_time'], 'available_bytes': allocation['available_bytes'],
+            'estimated_increment_bytes': increment, 'decision': allocation['decision']}
+
+
+def local_memory_plan(root, model, metadata, weights, models, context_tokens, hardware,
+                      calibration=None, manifest_digest=None):
+    from monitoring import ResourceWait
+    plan = estimate(model, metadata, weights, models, context_tokens, hardware, calibration, manifest_digest)
+    try:
+        second = recheck_mac_capacity(root, hardware, plan['decision'])
+    except ResourceWait as error:
+        error.state['capacity_recheck'] = {
+            'first': capacity_observation(hardware, plan, plan['estimated_increment_bytes']),
+            'second': {'decision': error.state.get('decision'), 'reason': error.state.get('reason')}}
+        raise
+    if second is None:
+        return plan, hardware, models
+    first = capacity_observation(hardware, plan, plan['estimated_increment_bytes'])
+    models = running()
+    plan = estimate(model, metadata, weights, models, context_tokens, second, calibration, manifest_digest)
+    plan['capacity_recheck'] = {'first': first,
+                                'second': capacity_observation(second, plan, plan['estimated_increment_bytes'])}
+    return plan, second, models
+
+
 def configure(provider, root, metadata, weights):
     """Propose a context cap before Smriti selects its optional pages."""
     if not enabled() or provider.port != 11434:
         return
     from model_context import allocation
-    from monitoring import require_resources
     if not positive(weights):
         denied('Installed model size is unavailable; cannot plan its memory allocation.')
     hardware = fresh_resources(root)
@@ -295,7 +356,8 @@ def configure(provider, root, metadata, weights):
     provider.memory_profile=calibration;provider.memory_profile_status=status
     if calibration:high=min(high,calibration['points'][-1]['covered_tokens'])
     digest=getattr(provider,'manifest_digest',None)
-    minimum = estimate(provider.model, metadata, weights, models, low, hardware,calibration,digest)
+    minimum, hardware, models = local_memory_plan(root, provider.model, metadata, weights, models,
+                                                 low, hardware, calibration, digest)
     if minimum['decision'] != 'ALLOW':
         minimum['calibration_status']=status
         with lease():
@@ -313,6 +375,8 @@ def configure(provider, root, metadata, weights):
     # A packet can stop before inference. Keep the actual context allocation
     # visible rather than leaving the last unrelated model's plan in Monitor.
     plan = estimate(provider.model, metadata, weights, models, low, hardware, calibration, digest)
+    if 'capacity_recheck' in minimum:
+        plan['capacity_recheck'] = minimum['capacity_recheck']
     plan['calibration_status'] = status
     provider.memory_cap_plan = plan
     with lease():
@@ -350,8 +414,8 @@ def refit_required_context(provider, root, observation):
         previous = getattr(provider, 'memory_profile', None)
         if previous and (not calibration or previous['sha256'] != calibration['sha256']):
             denied('MLX calibration changed before mandatory context preflight.')
-        plan = estimate(provider.model, original, weights, models, context, hardware,
-                        calibration, getattr(provider, 'manifest_digest', None))
+        plan, hardware, models = local_memory_plan(root, provider.model, original, weights, models,
+                                                  context, hardware, calibration, getattr(provider, 'manifest_digest', None))
         plan.update(calibration_status=status, context_observation=observation,
                     model_context_limit=supported)
         data = read_state(); data.update(plan=plan, resident_models=models)
@@ -415,6 +479,12 @@ def mark_transport_started(provider, call_id):
         start()
 
 
+def _check_interrupted_residency(interrupted, models):
+    if ownership() == 'exclusive' and any(m['name'] == interrupted.get('model') for m in models):
+        denied('The interrupted request has no confirmed completion; exclusive runtime ownership is still uncertain.',
+               kind='interrupted')
+
+
 @contextlib.contextmanager
 def dispatch(provider, root, call_id, system, payload, schema):
     provider.runtime_context_tokens = dispatch_context(provider, system, payload, schema)
@@ -428,8 +498,7 @@ def dispatch(provider, root, call_id, system, payload, schema):
         interrupted=data.get('active')
         if interrupted:
             retain_interruption(data, interrupted)
-            if ownership() == 'exclusive' and any(m['name']==interrupted.get('model') for m in models):
-                denied('The interrupted request has no confirmed completion; exclusive runtime ownership is still uncertain.', kind='interrupted')
+            _check_interrupted_residency(interrupted, models)
         # In shared mode residency is not request liveness: other clients can
         # keep the same model loaded. An explicit request may proceed through
         # fresh admission under our OS lease; Ollama schedules its own queue.
@@ -441,10 +510,6 @@ def dispatch(provider, root, call_id, system, payload, schema):
             provider.manifest_digest=tag.get('digest')
         if not positive(weights): denied('Installed model size is unavailable at dispatch.')
         expected_digest=getattr(provider,'manifest_digest',None)
-        if expected_digest:
-            tag=next((m for m in api('/api/tags').get('models',[]) if m.get('name')==provider.model),None)
-            if not tag or tag.get('digest')!=expected_digest or tag.get('size')!=weights:
-                denied('Installed model changed after context selection; retry with fresh metadata.',kind='identity_changed')
         metadata = getattr(provider, 'context_metadata', {})
         if not metadata:
             metadata=api('/api/show',{'model':provider.model})
@@ -454,8 +519,14 @@ def dispatch(provider, root, call_id, system, payload, schema):
         if previous and (not calibration or previous['sha256']!=calibration['sha256']):
             denied('MLX calibration changed after context selection; retry with a fresh allocation.')
         minimum_context = provider.runtime_context_tokens
-        plan = estimate(provider.model, metadata, weights, models, minimum_context, hardware,
-                        calibration, expected_digest)
+        plan, hardware, models = local_memory_plan(root, provider.model, metadata, weights, models,
+                                                  minimum_context, hardware, calibration, expected_digest)
+        if expected_digest:
+            tag=next((m for m in api('/api/tags').get('models',[]) if m.get('name')==provider.model),None)
+            if not tag or tag.get('digest')!=expected_digest or tag.get('size')!=weights:
+                denied('Installed model changed after context selection; retry with fresh metadata.',kind='identity_changed')
+        if interrupted and 'capacity_recheck' in plan:
+            _check_interrupted_residency(interrupted, models)
         warm = low_chat_can_stay_warm(provider, system, payload, metadata, weights)
         reuse = False
         if warm:
@@ -478,6 +549,8 @@ def dispatch(provider, root, call_id, system, payload, schema):
                     if (candidate['decision'] == 'ALLOW'
                             and candidate['cold_estimate_bytes'] <= LOW_CHAT_MAX_ESTIMATED_MEMORY):
                         provider.runtime_context_tokens = context
+                        if 'capacity_recheck' in plan:
+                            candidate['capacity_recheck'] = plan['capacity_recheck']
                         plan, reuse = candidate, True
         keep_alive = (LOW_CHAT_KEEP_ALIVE_SECONDS if warm and plan['decision'] == 'ALLOW'
                       and plan['cold_estimate_bytes'] <= LOW_CHAT_MAX_ESTIMATED_MEMORY else 0)

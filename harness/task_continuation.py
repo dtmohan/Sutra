@@ -312,7 +312,7 @@ def _model(stop):
 
 def _model_ready(root, stop, hardware):
     """Inspect only; never configure, activate, unload or infer."""
-    from runtime_memory import api, estimate, profile_for, running
+    from runtime_memory import api, local_memory_plan, profile_for, running
     model = _model(stop)
     if not isinstance(model, str) or not model:
         return False, {'reason': 'The blocked provider identity was not recorded; explicit inspection is required.'}
@@ -356,7 +356,8 @@ def _model_ready(root, stop, hardware):
     if type(context) is not int or context <= 0:
         return False, {'model': model, 'reason': 'The blocked model allocation was not recorded.'}
     profile, _ = profile_for(SimpleNamespace(model=model, port=11434), metadata, tag)
-    fresh = estimate(model, metadata, tag.get('size'), running(), context, hardware, profile, tag.get('digest'))
+    fresh, _, _ = local_memory_plan(root, model, metadata, tag.get('size'), running(), context,
+                                    hardware, profile, tag.get('digest'))
     return fresh['decision'] == 'ALLOW', {'provider': 'ollama', 'model': model, 'plan': fresh}
 
 

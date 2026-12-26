@@ -36,6 +36,155 @@ class RuntimeMemoryTests(unittest.TestCase):
         data={'owned':{'name':'large','digest':'weights1','completed_at':1},'active':None,**extra}
         rm.write_state(data)
 
+    def mac_sample(self, available, *, age=0, pressure=1):
+        return {'wall_time': rm.time.time() - age, 'thermal_state': 0,
+                'memory_pressure_raw': pressure, 'free_bytes': available, 'inactive_bytes': 0}
+
+    def cache_mac_sample(self, available, *, pressure=1):
+        sample = self.mac_sample(available, age=1, pressure=pressure)
+        (self.root / 'telemetry.json').write_text(json.dumps(sample))
+        return sample
+
+    def test_mac_minimum_context_rechecks_capacity_then_sizes_from_reclaimed_memory(self):
+        p = self.provider()
+        first = self.cache_mac_sample(14 * rm.GIB)
+        with patch.object(sys, 'platform', 'darwin'), \
+                patch('monitoring._collect_hardware',
+                      side_effect=lambda _: (self.mac_sample(20 * rm.GIB), 'native-telemetry')) as refresh, \
+                patch.object(rm, 'running', side_effect=[[], []]) as inventory:
+            rm.configure(p, self.root, self.metadata, p.memory_weights)
+        refresh.assert_called_once()
+        self.assertEqual(inventory.call_count, 2)
+        plan = p.memory_cap_plan
+        self.assertEqual(plan['decision'], 'ALLOW')
+        self.assertEqual(plan['available_bytes'], 20 * rm.GIB)
+        self.assertGreater(p.context_metadata['_sutra_runtime_cap'], 4096)
+        receipt = plan['capacity_recheck']
+        self.assertEqual(receipt['first']['decision'], 'BRIDGE')
+        self.assertEqual(receipt['first']['sample_at'], first['wall_time'])
+        self.assertEqual(receipt['second']['decision'], 'ALLOW')
+        self.assertGreater(receipt['second']['sample_at'], first['wall_time'])
+        self.assertEqual(rm.read_state()['plan']['capacity_recheck'], receipt)
+
+    def test_mac_mandatory_context_refit_uses_one_new_sample_preserving_reserves(self):
+        p = self.provider()
+        p.budget = Budget(8192, 1024, 256)
+        p.context_metadata = dict(self.metadata, _sutra_runtime_cap=8192)
+        observed = {'required_context': 14024, 'required_input': 13000, 'output_reserve': 1024}
+        self.cache_mac_sample(14 * rm.GIB)
+        with patch.object(sys, 'platform', 'darwin'), \
+                patch('monitoring._collect_hardware',
+                      side_effect=lambda _: (self.mac_sample(20 * rm.GIB), 'native-telemetry')) as refresh, \
+                patch.object(rm, 'running', side_effect=[[], []]):
+            rm.refit_required_context(p, self.root, observed)
+        refresh.assert_called_once()
+        self.assertGreaterEqual(p.budget.context_limit, observed['required_context'])
+        self.assertEqual((p.budget.response_reserve, p.budget.template_reserve), (1024, 256))
+        plan = rm.read_state()['plan']
+        self.assertEqual(plan['context_observation'], observed)
+        self.assertEqual(plan['capacity_recheck']['second']['decision'], 'ALLOW')
+
+    def test_mac_dispatch_rechecks_residency_before_transport_preserving_task(self):
+        p = self.provider()
+        p.manifest_digest = self.row['digest']
+        self.cache_mac_sample(14 * rm.GIB)
+        payload = {'task': 'resume', 'context': ['prior result'], 'permissions': {'read': True},
+                   'spent': {'calls': 3, 'source_bytes': 128}}
+        original, budget = copy.deepcopy(payload), p.budget
+        with patch.object(sys, 'platform', 'darwin'), \
+                patch('monitoring._collect_hardware',
+                      side_effect=lambda _: (self.mac_sample(14 * rm.GIB), 'native-telemetry')) as refresh, \
+                patch.object(rm, 'api', return_value={'models': [self.row]}), \
+                patch.object(rm, 'running', side_effect=[[], [self.row]]) as inventory:
+            with rm.dispatch(p, self.root, 'saved-call', 'system', payload, {}) as plan:
+                self.assertEqual(plan['decision'], 'ALLOW')
+                self.assertEqual(plan['resident_weight_credit_bytes'], p.memory_weights)
+                self.assertEqual(plan['capacity_recheck']['first']['decision'], 'BRIDGE')
+                self.assertIsNone(rm.read_state().get('active'))
+        refresh.assert_called_once()
+        self.assertEqual(inventory.call_count, 2)
+        self.assertEqual(payload, original)
+        self.assertEqual(p.budget, budget)
+
+    def test_mac_dispatch_has_no_refresh_tax_inside_reserve(self):
+        p = self.provider()
+        context = rm.dispatch_context(p, 'system', {}, {})
+        minimum = p.memory_weights + context * rm.kv_bytes_per_token(self.metadata) + rm.HEADROOM
+        self.cache_mac_sample(minimum + 1024**2)
+        with patch.object(sys, 'platform', 'darwin'), \
+                patch('monitoring._collect_hardware', side_effect=AssertionError('unexpected refresh')), \
+                patch.object(rm, 'running', side_effect=[[]]):
+            with rm.dispatch(p, self.root, 'fits', 'system', {}, {}) as plan:
+                self.assertEqual(plan['decision'], 'ALLOW')
+                self.assertFalse(plan.get('capacity_recheck'))
+
+    def test_mac_dispatch_revalidates_model_identity_after_capacity_confirmation(self):
+        p = self.provider()
+        p.manifest_digest = self.row['digest']
+        self.cache_mac_sample(14 * rm.GIB)
+        installed = dict(self.row)
+
+        def collect(_):
+            installed['digest'] = 'replacement'
+            return self.mac_sample(20 * rm.GIB), 'native-telemetry'
+
+        with patch.object(sys, 'platform', 'darwin'), \
+                patch('monitoring._collect_hardware', side_effect=collect) as refresh, \
+                patch.object(rm, 'api', side_effect=lambda _: {'models': [dict(installed)]}), \
+                patch.object(rm, 'running', return_value=[]):
+            with self.assertRaises(ResourceWait) as stopped:
+                with rm.dispatch(p, self.root, 'saved-call', 'system', {}, {}):
+                    self.fail('the replacement model must not be dispatched')
+        refresh.assert_called_once()
+        self.assertEqual(stopped.exception.state['runtime']['kind'], 'identity_changed')
+        self.assertIsNone(rm.read_state().get('active'))
+
+    def test_mac_recheck_stops_on_persistent_shortfall_or_invalid_new_evidence(self):
+        p = self.provider()
+        budget = p.budget
+        categories = {'shortfall': 'model_admission', 'pressure': 'hardware_pressure',
+                      'duplicate': 'measurement_unavailable', 'unavailable': 'measurement_unavailable'}
+        for outcome, expected_category in categories.items():
+            first = self.cache_mac_sample(14 * rm.GIB)
+            def collect(_):
+                if outcome == 'unavailable':
+                    raise OSError('collector unavailable')
+                if outcome == 'duplicate':
+                    return dict(first, free_bytes=20 * rm.GIB), 'native-telemetry'
+                if outcome == 'pressure':
+                    return self.mac_sample(20 * rm.GIB, pressure=2), 'native-telemetry'
+                return self.mac_sample(14 * rm.GIB), 'native-telemetry'
+            with self.subTest(outcome=outcome), patch.object(sys, 'platform', 'darwin'), \
+                    patch('monitoring._collect_hardware', side_effect=collect) as refresh, \
+                    patch.object(rm, 'running', return_value=[]):
+                with self.assertRaises(ResourceWait) as stopped:
+                    with rm.dispatch(p, self.root, 'saved-call', 'system', {}, {}):
+                        self.fail('a blocked second observation must not admit transport')
+                self.assertEqual(stopped.exception.category, expected_category)
+                refresh.assert_called_once()
+                self.assertIsNone(rm.read_state().get('active'))
+                self.assertEqual(p.budget, budget)
+
+    def test_first_hardware_pressure_never_triggers_a_capacity_retry(self):
+        p = self.provider()
+        self.cache_mac_sample(20 * rm.GIB, pressure=2)
+        with patch.object(sys, 'platform', 'darwin'), patch('monitoring._collect_hardware') as refresh, \
+                patch.object(rm, 'running') as inventory:
+            with self.assertRaises(ResourceWait):
+                rm.configure(p, self.root, self.metadata, p.memory_weights)
+        refresh.assert_not_called()
+        inventory.assert_not_called()
+
+    def test_terminal_capacity_decision_blocks_without_recheck(self):
+        p = self.provider()
+        self.cache_mac_sample(7 * rm.GIB)
+        with patch.object(sys, 'platform', 'darwin'), patch('monitoring._collect_hardware') as refresh, \
+                patch.object(rm, 'running', return_value=[]):
+            with self.assertRaises(ResourceWait) as stopped:
+                rm.configure(p, self.root, self.metadata, p.memory_weights)
+        self.assertIn(stopped.exception.state['runtime']['plan']['decision'], ('FIN', 'COMPOUND_FIN'))
+        refresh.assert_not_called()
+
     def test_context_fits_packet_without_mutating_prompt_or_budget(self):
         p=self.provider();payload={'contract':{'goal':'review','constraints':{'network_allowed':False}},'recent_turns':['Keep X unchanged'],'pages':[{'value':'code'}]}
         original=canonical(payload);budget=p.budget

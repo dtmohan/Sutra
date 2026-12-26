@@ -26,11 +26,19 @@ class ProviderStartupTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.storage = Path(directory.name)
         clock = patch('provider_startup.time.time', return_value=1001)
-        clock.start()
+        self.clock = clock.start()
         self.addCleanup(clock.stop)
         collect = patch('monitoring._collect_hardware', return_value=(sample(), 'native-telemetry'))
         self.collect = collect.start()
         self.addCleanup(collect.stop)
+
+    def collect_in_order(self, *samples):
+        observations = iter(samples)
+        def collect(_):
+            observation = next(observations)
+            self.clock.return_value = observation['wall_time']
+            return observation, 'native-telemetry'
+        self.collect.side_effect = collect
 
     def test_normal_startup_uses_measured_hardware_and_memory_kernel(self):
         result = provider_startup.admission(20 * GIB, self.storage)
@@ -48,6 +56,7 @@ class ProviderStartupTests(unittest.TestCase):
         self.assertFalse(result['admitted'])
         self.assertEqual(result['decision'], 'BRIDGE')
         self.assertEqual(result['memory_allocation']['decision'], 'ALLOW')
+        self.collect.assert_called_once()
 
     def test_explicit_native_first_load_labels_the_unknown_peak(self):
         result = provider_startup.admission(None, self.storage, native_fit=True)
@@ -66,13 +75,46 @@ class ProviderStartupTests(unittest.TestCase):
             self.assertFalse(result['admitted'])
 
     def test_insufficient_capacity_uses_existing_memory_adapter(self):
-        self.collect.return_value = sample(free=21 * GIB), 'native-telemetry'
-        result = provider_startup.admission(20 * GIB, self.storage)
+        self.collect_in_order(sample(free=21 * GIB), sample(1001.5, free=21 * GIB))
+        with patch.object(sys, 'platform', 'darwin'):
+            result = provider_startup.admission(20 * GIB, self.storage)
         self.assertFalse(result['admitted'])
         self.assertTrue(result['hardware']['admitted'])
         self.assertEqual(result['decision'], result['memory_allocation']['decision'])
         self.assertNotEqual(result['decision'], 'ALLOW')
         self.assertEqual(result['available_bytes'], 21 * GIB)
+        self.assertEqual(self.collect.call_count, 2)
+
+    def test_mac_cold_start_uses_reclaimed_memory_on_a_distinct_second_sample(self):
+        original = b'saved context, permissions and consumed budget'
+        ledger = self.storage / 'state.sqlite'
+        ledger.write_bytes(original)
+        self.collect_in_order(sample(free=23 * GIB), sample(1001.5, free=26 * GIB))
+        with patch.object(sys, 'platform', 'darwin'):
+            result = provider_startup.admission(20 * GIB, self.storage)
+        self.assertTrue(result['admitted'])
+        self.assertEqual(result['available_bytes'], 26 * GIB)
+        self.assertEqual(result['memory_allocation']['decision'], 'ALLOW')
+        self.assertEqual(self.collect.call_count, 2)
+        self.assertEqual(ledger.read_bytes(), original)
+        self.assertEqual(list(self.storage.iterdir()), [ledger])
+
+    def test_mac_cold_start_duplicate_timestamp_cannot_relieve_capacity_wait(self):
+        self.collect_in_order(sample(free=23 * GIB), sample(free=26 * GIB))
+        with patch.object(sys, 'platform', 'darwin'):
+            result = provider_startup.admission(20 * GIB, self.storage)
+        self.assertFalse(result['admitted'])
+        self.assertFalse(result['hardware']['available'])
+        self.assertEqual(self.collect.call_count, 2)
+
+    def test_portable_startup_does_not_recheck_mac_reclamation(self):
+        portable = {'profile': 'portable-memory-v1', 'wall_time': 1001,
+                    'available_bytes': 23 * GIB, 'physical_memory_bytes': 64 * GIB}
+        self.collect.return_value = portable, 'portable-telemetry'
+        with patch.object(sys, 'platform', 'darwin'):
+            result = provider_startup.admission(20 * GIB, self.storage)
+        self.assertFalse(result['admitted'])
+        self.collect.assert_called_once()
 
     def test_admission_accepts_portable_available_memory(self):
         portable = {'profile': 'portable-memory-v1', 'wall_time': 1001,
@@ -86,10 +128,11 @@ class ProviderStartupTests(unittest.TestCase):
         original = sample(990, free=50 * GIB)
         cached = self.storage / 'telemetry.json'
         cached.write_text(json.dumps(original))
-        self.collect.return_value = sample(free=21 * GIB), 'native-telemetry'
-        result = provider_startup.admission(20 * GIB, self.storage)
+        self.collect_in_order(sample(free=21 * GIB), sample(1001.5, free=21 * GIB))
+        with patch.object(sys, 'platform', 'darwin'):
+            result = provider_startup.admission(20 * GIB, self.storage)
         self.assertFalse(result['admitted'])
-        self.assertEqual(result['hardware']['sample']['wall_time'], 1001)
+        self.assertEqual(result['hardware']['sample']['wall_time'], 1001.5)
         self.assertEqual(result['available_bytes'], 21 * GIB)
         self.assertEqual(json.loads(cached.read_text()), original)
 

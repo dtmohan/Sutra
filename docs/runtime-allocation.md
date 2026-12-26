@@ -23,6 +23,19 @@ checks fresh system pressure, residency and installed model identity under the
 Sutra inference lease. A model that disappeared, changed or cannot accommodate
 the selected context cannot inherit its earlier admission.
 
+On a Mac with healthy native telemetry, a memory allocation of `BRIDGE` triggers
+one recheck before Sutra delays the load. The second sample must be fresh and
+distinct, with about 400 ms between samples when the first is current. Ollama
+also refreshes model residency before recalculating the same allocation. The
+plan records both observations under `capacity_recheck`. A load that already
+fits proceeds immediately. OS pressure, terminal decisions and missing
+measurements continue to block admission.
+
+RTX admission evaluates GPU and host reserves independently. Cold startup
+uses the registered restoration estimates. Resident inference checks the
+incremental working set against both pools. The additional margins evaluated
+in the near-reserve experiments are observational.
+
 These are estimates, not a measured peak-memory guarantee. Shared Ollama clients
 can change residency after observation. Credit never increases the OS available
 memory measurement and does not authorize unloading another client's model.

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.61.7
+
+- On a healthy Mac, Sutra rechecks available memory once when the first capacity check suggests delaying a model load. Ollama also refreshes model residency before the second check. Loads that fit on the first reading proceed immediately.
+- The allocation receipt records both readings for recovered and confirmed capacity waits. The additional experimental margin stays observe-only. RTX startup and resident inference continue to check host RAM and VRAM independently.
+
 ## 0.61.4
 
 - Workspace reviews use the request and the admitted source map to choose implementation evidence. Broad reviews look for registered request handlers. Targeted reads can follow a mapped caller or dependency into another file.

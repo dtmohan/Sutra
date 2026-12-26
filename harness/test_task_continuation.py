@@ -2,6 +2,8 @@
 import copy
 from contextlib import contextmanager
 import json
+import os
+import sys
 import time
 from types import SimpleNamespace
 import unittest
@@ -152,6 +154,52 @@ class ContinuationRecoveryTests(unittest.TestCase):
         collect.assert_called_once()
         self.assertEqual(json.loads((self.root / 'telemetry.json').read_text()), old)
         self.assertEqual(review_budget.usage(self.s, sid), before)
+
+    def test_saved_model_capacity_probe_requires_a_new_sample_and_preserves_spending(self):
+        gib = 1024**3
+        out = self.until('CHILDREN')
+        stop = saved(blocker='model_admission')['stop']
+        stop['measurement']['runtime'] = {'kind': 'model_capacity', 'inference_started': False,
+                                         'plan': {'model': 'local-model', 'context_tokens': 4096}}
+        flow.move(self.s, out['flow_id'], 'PAUSED', 'RESOURCE_STOPPED', workflow_stop=stop)
+        paused = flow.response(self.s, out['flow_id'])
+        sid = self.meta['active']
+        spent, pinned, calls = review_budget.usage(self.s, sid), self.s.pinned(sid), len(self.models)
+        tag = {'name': 'local-model', 'size': 20 * gib, 'digest': 'saved-model'}
+        reads = {'/api/tags': {'models': [tag]}, '/api/show': {'details': {'format': 'gguf'}}}
+        self.s.close()
+        self.s = InvocationLedger(self.root / 'state.sqlite')
+        for fresh in (False, True):
+            first = dict(telemetry_fixture.sample(time.time() - 1), free_bytes=23 * gib)
+            (self.root / 'telemetry.json').write_text(json.dumps(first))
+
+            def collect(_):
+                stamp = time.time() if fresh else first['wall_time']
+                return dict(first, wall_time=stamp, free_bytes=26 * gib), 'native-telemetry'
+
+            with self.subTest(fresh=fresh), patch.object(sys, 'platform', 'darwin'), \
+                    patch.dict(os.environ, SUTRA_RUNTIME_DIR=str(self.root / 'runtime')), \
+                    patch('monitoring._collect_hardware', side_effect=collect) as refresh, \
+                    patch('runtime_memory.running', return_value=[]), \
+                    patch('runtime_memory.api', side_effect=lambda path, *args: reads[path]):
+                probed = self.step(paused, event='continuation_probe')
+                observation = probed['continuation_probe']['observation']
+                refresh.assert_called_once()
+                self.assertEqual(probed['continuation_probe']['ready'], fresh)
+                self.assertFalse(observation['inference_started'])
+                if fresh:
+                    self.assertEqual(probed['continuation']['next_event'], 'resume')
+                    receipt = observation['provider']['plan']['capacity_recheck']
+                    self.assertEqual((receipt['first']['decision'], receipt['second']['decision']),
+                                     ('BRIDGE', 'ALLOW'))
+                else:
+                    self.assertEqual(probed['continuation']['disposition'], 'wait')
+                    self.assertFalse(observation['blocking_measurement']['admitted'])
+                for key in ('flow_id', 'cursor', 'state', 'children'):
+                    self.assertEqual(probed[key], paused[key])
+                self.assertEqual(self.s.pinned(sid), pinned)
+                self.assertEqual(review_budget.usage(self.s, sid), spent)
+                self.assertEqual(len(self.models), calls)
 
     def test_unchanged_probes_update_one_snapshot_without_growing_audit_history(self):
         out = self.paused(); sid = self.meta['active']

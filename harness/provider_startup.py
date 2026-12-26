@@ -8,8 +8,8 @@ from tempfile import TemporaryDirectory
 import time
 
 from karma_adapter import KarmaAdapter
-from monitoring import resource_state
-from runtime_memory import HEADROOM
+from monitoring import ResourceWait, resource_state
+from runtime_memory import HEADROOM, capacity_observation, recheck_mac_capacity
 
 
 def admission(cold_memory_bytes, storage, *, native_fit=False):
@@ -45,10 +45,27 @@ def admission(cold_memory_bytes, storage, *, native_fit=False):
     # An explicit first native load has no measured footprint. This check
     # admits only the current machine reserve. Strata sizes its own runtime;
     # the manager refreshes pressure while waiting for generation readiness.
-    allocation = KarmaAdapter().memory_allocation(cold_memory_bytes or 0, available, HEADROOM)
+    increment = cold_memory_bytes or 0
+    allocation = KarmaAdapter().memory_allocation(increment, available, HEADROOM)
     result.update(available_bytes=available, memory_allocation=allocation)
     if not hardware['admitted']:
         return result
+    try:
+        second = recheck_mac_capacity(storage, hardware, allocation['decision'])
+    except ResourceWait as error:
+        result.update(hardware=error.state, decision=error.state.get('decision'), reason=str(error))
+        result['capacity_recheck'] = {'first': capacity_observation(hardware, allocation, increment),
+                                      'second': {'hardware': error.state}}
+        result.pop('available_bytes')
+        result.pop('memory_allocation')
+        return result
+    if second is not None:
+        first = capacity_observation(hardware, allocation, increment)
+        sample = second['sample']
+        available = sample['free_bytes'] + sample['inactive_bytes']
+        allocation = KarmaAdapter().memory_allocation(increment, available, HEADROOM)
+        result.update(hardware=second, available_bytes=available, memory_allocation=allocation,
+                      capacity_recheck={'first': first, 'second': capacity_observation(second, allocation, increment)})
     result.update(admitted=allocation['decision'] == 'ALLOW', decision=allocation['decision'])
     result['reason'] = ('Measured hardware and cold provider memory allocation allow startup'
                         if result['admitted'] else
