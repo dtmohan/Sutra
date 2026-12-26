@@ -26,6 +26,43 @@ def _python_branch(text):
             return dict(condition=condition, effect='throw', value=ast.get_source_segment(text, exc), line=node.lineno-1)
 
 
+_JS_SOURCE = {'.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts'}
+
+
+def _parse_js(path, text, operation, output_limit):
+    from sandbox_process import parser_output
+    compiler = Path(__file__).resolve().parents[1] / 'vendor/typescript/typescript.js'
+    status, output, _ = parser_output(os.environ['KARMA_NODE'], Path(__file__).with_suffix('.js'), compiler,
+                                      {'name': path.name, 'text': text, 'operation': operation},
+                                      seconds=4, output_limit=output_limit)
+    if status:
+        raise InvalidUpdate('The source excerpt parser did not finish')
+    return json.loads(output)
+
+
+def return_field_analysis(unit):
+    """Read the precedence of explicit returned fields in a cited JS/TS excerpt."""
+    path = Path(unit['path'])
+    text = unit['text']
+    if path.suffix.lower() not in _JS_SOURCE or '??' not in text:
+        return {'status': 'not_applicable', 'facts': [], 'unresolved': []}
+    if type(unit.get('start_line')) is not int or unit['start_line'] < 1 or len(text.encode()) > 16384:
+        return {'status': 'incomplete', 'facts': [], 'unresolved': []}
+    if not os.environ.get('KARMA_NODE'):
+        return {'status': 'unavailable', 'facts': [], 'unresolved': []}
+    try:
+        result = _parse_js(path, text, 'return_fields', 16384)
+    except InvalidUpdate as exc:
+        status = 'incomplete' if 'exceeded' in str(exc).lower() else 'unavailable'
+        return {'status': status, 'facts': [], 'unresolved': []}
+    except (OSError, ValueError):
+        return {'status': 'unavailable', 'facts': [], 'unresolved': []}
+    for fact in result['facts']:
+        fact['line'] += unit['start_line']
+        fact['return_line'] += unit['start_line']
+    return result
+
+
 def source_check(unit):
     path = Path(unit['path'])
     text = unit['text']
@@ -34,12 +71,8 @@ def source_check(unit):
     try:
         if path.suffix == '.py':
             result = _python_branch(text)
-        elif path.suffix in {'.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx'} and os.environ.get('KARMA_NODE'):
-            from sandbox_process import parser_output
-            compiler = Path(__file__).resolve().parents[1] / 'vendor/typescript/typescript.js'
-            status, output, _ = parser_output(os.environ['KARMA_NODE'], Path(__file__).with_suffix('.js'), compiler,
-                                              {'name': path.name, 'text': text}, seconds=4, output_limit=4096)
-            result = None if status else json.loads(output)
+        elif path.suffix.lower() in _JS_SOURCE and os.environ.get('KARMA_NODE'):
+            result = _parse_js(path, text, 'guarded_outcome', 4096)
         else:
             return None
     except (ValueError, SyntaxError, InvalidUpdate, OSError, RecursionError):

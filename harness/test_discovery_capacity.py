@@ -298,6 +298,37 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(supplied, [memory])
         self.assertEqual(retrieve.call_args.kwargs, {'mandatory_only': True})
 
+    def test_pager_can_report_overflow_before_writer_measurement_refits_optional_source(self):
+        import chat_runtime
+        import conversation_memory
+        from types import SimpleNamespace
+
+        parent, data = inputs()
+        parent['parent_source_funding_version'] = 1
+        data['sources']['leaf.py'] += '\n'.join(f'choice{i} = "fallback-{i}"' for i in range(300))
+        store = SimpleNamespace(read_page=lambda *_: SimpleNamespace(key='latest', version=1, content_hash='f'*64))
+        turn = {'id': 'latest', 'facts': ['Read only.'], 'user': 'Architecture question.', 'assistant': '',
+                'model': 'local', 'legacy': False, 'summary': 'earlier'}
+        budget = Budget(12000, 2048, 256)
+        def pager(s, p, allocation, *, mandatory_only):
+            self.assertTrue(mandatory_only)
+            self.assertEqual(allocation, budget)
+            return conversation_memory.working_set(s, 'T', 'latest', p['request'], allocation, p,
+                                                   chat_runtime.SYSTEM, chat_runtime.schema, extra_bytes=0)
+        with patch('conversation_memory.history', return_value=[turn]), \
+                patch('chat_runtime.conversation_pages', side_effect=pager) as retrieval:
+            turn['assistant'] = 'latest ' + 'x' * 1000
+            packet, measured = capacity._writer(store, parent, data, budget)
+            self.assertGreater(retrieval.call_count, 1)
+            self.assertTrue(measured['financial_fits'])
+            self.assertEqual(packet['memory']['recent_turns'][0]['assistant_unverified'], turn['assistant'])
+            self.assertEqual([pin['quote'] for pin in packet['memory']['pinned_user_statements']], turn['facts'])
+            self.assertTrue(packet['excerpts'])
+            turn['assistant'] = 'latest ' + 'x' * 8000
+            stopped = capacity.measure(store, 'T', parent, data, budget)
+            self.assertEqual(stopped['status'], 'unavailable')
+            self.assertIsNone(stopped['holdback'])
+
     def test_unfitted_reviewer_does_not_invent_an_upper_bound_below_its_probe(self):
         parent, data = inputs()
         plan = capacity.measure(None, 'A', parent, data, Budget(65536, 4096, 256),

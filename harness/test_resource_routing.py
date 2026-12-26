@@ -121,10 +121,66 @@ class ResourceRoutingTests(unittest.TestCase):
             self.assertIsNone(routing.propose(self.s,out['flow_id'],data,req,self.stop().state,'SYNTHESIS'))
 
     def test_configuration_changes_and_explicit_tiers_do_not_reuse_auto_choice(self):
-        saved={'resource_fallback':{'models':MODELS,'tier':'low'}}
-        self.assertEqual(routing.effective(saved,MODELS,'auto'),'resource-low')
-        self.assertEqual(routing.effective(saved,MODELS,'high'),'high')
-        self.assertEqual(routing.effective(saved,dict(MODELS,low='different'),'auto'),'auto')
+        saved={'resource_fallback':{'models':MODELS,'tier':'low','phase':'CHILDREN','owner':'partition-one'}}
+        self.assertEqual(routing.effective(saved,MODELS,'auto','CHILDREN','partition-one'),'resource-low')
+        self.assertEqual(routing.effective(saved,MODELS,'auto','CHILDREN','partition-two'),'auto')
+        self.assertEqual(routing.effective(saved,MODELS,'auto','SYNTHESIS','parent'),'auto')
+        self.assertEqual(routing.effective(saved,MODELS,'high','CHILDREN','partition-one'),'high')
+        self.assertEqual(routing.effective(saved,dict(MODELS,low='different'),'auto','CHILDREN','partition-one'),'auto')
+
+    def test_saved_child_fallbacks_leave_parent_a_fresh_high_route_and_recovery_allowance(self):
+        out = self.children()
+        sid = self.meta['active']
+        contract = self.s.pinned(sid)
+        # Replay the phase/owner-bound receipts written by the earlier policy.
+        # Its partition could start on High and then exhaust both switches.
+        first = out['children'][0]['id']
+        out = self.fail_stage(out, 'subagent_runtime.run', tier='high')
+        out = self.fail_stage(out, 'subagent_runtime.run', tier='mid')
+        self.assertEqual(out['resource_fallback']['owner'], first)
+        paid_before = review_budget.usage(self.s, sid)
+        self.s.close()
+        self.s = InvocationLedger(self.root/'state.sqlite')
+        self.assertEqual(review_budget.usage(self.s, sid), paid_before)
+        self.assertEqual(self.s.pinned(sid), contract)
+        out = self.step(out, tier='auto')
+        self.assertEqual(out['child']['route']['mode'], 'resource-low')
+        first_spent = machine.spent(self.s, first)
+        out = self.step(out, tier='auto')
+        self.assertEqual(out['child']['route']['tier'], 'low')
+        self.assertEqual(out['child']['route']['mode'], 'auto')
+        out = self.step(out, tier='auto')
+        self.assertEqual(out['state'], 'SYNTHESIS')
+        self.assertIsNone(out['resource_fallback'])
+        parent = out['execution_id']
+        joined = self.s.db.execute('SELECT count(*) FROM invocations WHERE session=?', (sid,)).fetchone()[0]
+        saved = review_budget.usage(self.s, sid)
+        # The actual parent packet must select High and carry both accepted
+        # children. Fail this particular model at pre-inference admission.
+        self.tier = 'high'
+        def refuse(gateway, role, call_id, system, packet, schema, delivery):
+            self.assertEqual(gateway.provider.model, MODELS['high'])
+            self.assertEqual(packet['route']['record']['choice']['tier'], 'high')
+            self.assertEqual(len(packet['child_results']), 2)
+            self.assertEqual(packet['contract'], contract)
+            raise self.stop('high')
+        from invocation_gateway import InvocationGateway
+        with patch.object(InvocationGateway, 'invoke', refuse), patch('runtime_memory.api', return_value=self.tags()):
+            out = self.step(out, tier='auto')
+        self.assertEqual(out['resource_fallback']['owner'], parent)
+        self.assertEqual(out['resource_fallback']['bounded_switch']['used'], 0)
+        self.assertEqual(out['resource_fallback']['tier'], 'mid')
+        self.assertEqual(review_budget.usage(self.s,sid)['used']['calls'], saved['used']['calls'])
+        self.assertEqual(self.s.db.execute('SELECT count(*) FROM invocations WHERE session=?', (sid,)).fetchone()[0], joined)
+        self.tier = 'mid'
+        out = self.step(out, tier='auto')
+        self.assertEqual(self.s.pinned(sid), contract)
+        self.assertEqual(machine.spent(self.s, first), first_spent)
+        packet = self.models[-1][1].payloads[0]
+        self.assertIn('CED724', canonical(packet))
+        self.assertEqual(packet['contract'], contract)
+        self.assertTrue(self.s.verify_invocations(sid))
+        self.assertGreater(review_budget.usage(self.s, sid)['used']['calls'], saved['used']['calls'])
 
     def test_coding_fallback_preserves_scoped_grant_and_requires_action_confirmation(self):
         from test_native_runtime import NativeModel

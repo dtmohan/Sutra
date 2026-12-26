@@ -37,6 +37,11 @@ MAX_METADATA = 2 * 1024 * 1024
 MAX_TEST_MS = 120000
 STAGING_SECONDS = 30
 
+
+def within_write_grant(targets, granted):
+    """Each replacement must name a distinct file from the approved project scope."""
+    return bool(targets) and len(targets) == len(set(targets)) and set(targets).issubset(granted)
+
 _RUNNER = """import resource, sys, unittest
 resource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))
 sys.path.insert(0, sys.argv[1])

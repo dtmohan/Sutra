@@ -14,6 +14,18 @@ admits each proposed reservation and each dispatch. ALLOW permits the checked
 operation; BRIDGE/FIN stop an oversized operation; COMPOUND_FIN takes precedence
 when an allocation is already exhausted. These decisions cannot grant permissions.
 
+A source-acquisition `BRIDGE` can return the question to the architect. In new
+focused implementation reviews, and in reviews with open questions from joined
+children, the reader receives the user's request, the already inspected span
+and available definitions. Questions from child reviewers travel with their
+originating task receipts. The architect can request an authorized read, search
+or listing, use existing evidence, or leave a question open for the writer.
+The exchange uses the remaining allocation. When a tool returns fresh evidence,
+the reader can examine it and continue under the ordinary progress and budget
+checks. A discovery pass offers this recovery once. The writer receives the
+reader's reply as a lead and cites the actual source. A saved reply can resume
+across a reload or model switch without another charge for the same operation.
+
 ```mermaid
 flowchart TD
   U[User request] --> C[Classify or explicit review]
@@ -30,6 +42,14 @@ flowchart TD
   G --> H[Kernel and host action checks]
   H --> R[Execute once and receipt]
 ```
+
+For an architecture review in **Auto**, Low extracts evidence from each assigned
+source partition. After the children join, the parent selects High to follow up
+and write the report. Each stage checks its own provider's capacity. A memory
+refusal on a child stays with that child. When assigning partitions, Auto leaves
+room for one writer and one claim check for each of the three report sections.
+Additional checks and repairs draw on the remaining task budget. A fixed tier
+uses the model selected by the user throughout the review.
 
 Every model, repository operation and edit/test commitment has an orchestration
 owner. Its charge and RUNNING transition commit in the same transaction as the

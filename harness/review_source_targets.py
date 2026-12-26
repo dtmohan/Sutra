@@ -1,9 +1,10 @@
 """Select a small set of source locations for a grounded architecture report."""
+import posixpath
 import re
 from collections import Counter
 from pathlib import PurePosixPath
 
-from review_context import EvidenceFocus, explicit_symbol, ordered_sources, ranked_declarations
+from review_context import EvidenceFocus, MappedFocus, _focus_terms, explicit_symbol, ordered_sources, ranked_declarations
 
 
 PURPOSE = ('readme', 'overview', 'architecture', 'design', 'about')
@@ -47,10 +48,121 @@ def _connected_address(graph, nodes, priority, path, symbol, weights):
         return other, line
 
 
+def _focused_entry(data, catalog, profile):
+    """Look for one implementation whose own interface and local calls explain a specific request."""
+    terms = profile.terms
+    if len(terms) < 2 or profile.file_mentions:
+        return None
+    graph = data['graph']
+    nodes = {node['id']: node for node in graph['nodes'] if node['path'] in catalog}
+    if any(explicit_symbol(profile.focus, node['path'], node['name']) for node in nodes.values()):
+        return None
+    calls = {}
+    for call in graph['calls']:
+        target = call.get('target')
+        if target in nodes and call['source'] in nodes and target != call['source']:
+            calls.setdefault(call['source'], set()).add(target)
+    labels = {i: terms & _focus_terms(node['name'].rsplit('.', 1)[-1]) for i, node in nodes.items()}
+    scores = {}
+    for i, targets in calls.items():
+        node = nodes[i]
+        if node['name'] == '<module>' or profile.auxiliary(node['path']):
+            continue
+        own = labels[i] | (terms & _focus_terms(node.get('text', '')))
+        matched = [labels[t] for t in targets if labels[t]]
+        if not own or not matched:
+            continue
+        callee_terms = set.union(*matched)
+        if len(callee_terms) >= 2:
+            scores[i] = (len(own | callee_terms), len(callee_terms), len(matched), len(own))
+    if not scores:
+        return None
+    best = max(scores.values())
+    winners = [i for i, score in scores.items() if score == best]
+    if len(winners) != 1:
+        return None
+    return nodes[winners[0]]
+
+
+def _focused_seeds(data, catalog, request, original):
+    profile = MappedFocus(request, track_boundaries=False)
+    winner = _focused_entry(data, catalog, profile)
+    if not winner:
+        return original
+    # Reuse already available code-read slots and their exact size profiles.
+    # Weak or ambiguous topic signals keep the complete structural recipe.
+    slots = [r for r in original if r['role'] not in ('purpose', 'validation')]
+    if not slots:
+        return original
+    slots.sort(key=lambda r: -r['profile']['max_lines'])
+    selected = [dict(slots[0], role='requested_implementation', path=winner['path'], line=winner['line'])]
+    nodes = {node['id']: node for node in data['graph']['nodes'] if node['path'] in catalog}
+    callers = [c for c in data['graph']['calls'] if c.get('target') == winner['id'] and c['source'] in nodes
+               and not profile.auxiliary(c['path']) and c['source'] != winner['id']]
+    if len(slots) > 1 and callers:
+        caller = min(callers, key=lambda c: (c['line'] - nodes[c['source']]['line'], c['path'], c['line']))
+        if (caller['path'], caller['line']) != (winner['path'], winner['line']):
+            selected.append(dict(slots[1], role='entry', path=caller['path'], line=caller['line']))
+    return ([r for r in original if r['role'] == 'purpose'] + selected
+            + [r for r in original if r['role'] == 'validation'])
+
+
+_IDENTIFIER = r'(?:[^\W\d]|\$)[\w$]*'
+_QUALIFIED = rf'{_IDENTIFIER}(?:\.{_IDENTIFIER})*'
+_CALL_NAME = re.compile(rf'(?<![\w$.])({_QUALIFIED})\s*\(')
+_CODE_NAME = re.compile(rf'`({_QUALIFIED})`')
+_PROSE_NAME = re.compile(rf'(?<![\w$.])({_QUALIFIED})(?![\w$.])')
+_SUBJECT_NAME = re.compile(rf'\b(?:function|method|does|trace|review|explain)\s+({_QUALIFIED})', re.I)
+
+
+def symbol_seed(data, catalog, request):
+    """Open a uniquely located caller. Leave selection of its dependencies to the reviewer."""
+    profile = MappedFocus(request, track_boundaries=False)
+    if any(PurePosixPath(p).suffix in ('.py', '.js', '.jsx', '.ts', '.tsx', '.html', '.md')
+           or '/' in p for p in profile.file_mentions):
+        return None  # An explicit source path keeps the existing path-directed workflow.
+    catalog = set(catalog)
+    nodes = [n for n in data['graph']['nodes'] if n['path'] in catalog
+             and n.get('kind') in ('function', 'class')]
+    names = set(_CALL_NAME.findall(request)) or set(_CODE_NAME.findall(request))
+    if not names:
+        # Code-shaped names can also occur in ordinary prose, e.g. "what does computeChart return?".
+        names = {word for word in _PROSE_NAME.findall(request)
+                 if '_' in word or (word[:1].islower() and not word.islower())}
+        declared = {n['name'] for n in nodes}
+        names.update(declared.intersection(_SUBJECT_NAME.findall(request)))
+    if names:
+        matches = [n for n in nodes if names.intersection(
+            (n['name'], n['name'].rsplit('.', 1)[-1], PurePosixPath(n['path']).stem + '.' + n['name']))]
+        if len(matches) != 1 or len(names) != 1:
+            return None
+        entry = matches[0]
+    else:
+        entry = _focused_entry(data, catalog, profile)
+    if not entry:
+        return None
+    path, line = entry['path'], entry['line']
+    # Include short file headers/imports without displacing the declaration.
+    start = line
+    if line <= 8 and not any(n['path'] == path and n['line'] < line for n in nodes):
+        preamble = ''.join(data['sources'][path].splitlines(keepends=True)[:line])
+        if len(preamble.encode()) <= 16384:
+            start = 1
+    return {'role': 'requested_implementation', 'symbol': entry['name'], 'declaration_line': line,
+            'selection_basis': 'requested_symbol' if names else 'mapped_behavior',
+            'path': path, 'line': start, 'source_sha256': data['versions'][path],
+            'profile': {'version': 1, 'max_bytes': 16384, 'max_lines': 64}}
+
+
 def select(data, catalog, request, *, version=4):
+    catalog = set(catalog)
+    targets = _structural_targets(data, catalog, request, version=version)
+    return _focused_seeds(data, catalog, request, targets) if version >= 6 else targets
+
+
+def _structural_targets(data, catalog, request, *, version):
     """Map task focus and graph references to read addresses, never source claims."""
     graph = data['graph']
-    catalog = set(catalog)
     sources = {path: value for path, value in data['sources'].items() if path in catalog}
     paths = ordered_sources(sources, graph, request, version=3)
     if not paths:
@@ -178,25 +290,122 @@ def select(data, catalog, request, *, version=4):
 
 
 
-def visible_call_targets(data, evidence, catalog, limit=16):
-    """Navigation addresses for resolved calls in the actual delivered units."""
-    catalog = set(catalog)
+def _visible_calls(data, evidence, *, check_columns=False):
     spans = {}
     for unit in evidence:
         first = unit['line']
-        spans.setdefault(unit['path'], []).append((first, first + len(unit['text'].splitlines()) - 1))
+        lines = unit['text'].splitlines()
+        spans.setdefault(unit['path'], []).append((first, unit.get('column', 0), lines))
+    for call in data['graph']['calls']:
+        for first, column, lines in spans.get(call['path'], ()):
+            index = call['line'] - first
+            if not 0 <= index < len(lines):
+                continue
+            if check_columns and call.get('named_import'):
+                # JS columns count UTF-16 units, whereas read cursors count characters.
+                line = lines[index]
+                if index == 0 and column:
+                    full = data['sources'][call['path']].splitlines()[first - 1]
+                    offset = len(full[:column].encode('utf-16-le')) // 2
+                else:
+                    offset = 0
+                start = call['column'] - offset
+                if not 0 <= start < len(line.encode('utf-16-le')) // 2:
+                    continue
+            yield call
+            break
+
+
+def _import_file(call, catalog):
+    binding = call.get('named_import')
+    if (not binding or call['path'] not in catalog or
+            PurePosixPath(call['path']).suffix not in ('.ts', '.tsx', '.js', '.jsx')):
+        return None
+    specifier = binding['specifier']
+    if not specifier.startswith(('./', '../')) or '\\' in specifier:
+        return None
+    path = posixpath.normpath(posixpath.join(posixpath.dirname(call['path']), specifier))
+    suffix = PurePosixPath(path).suffix
+    if suffix:
+        candidates = [path]
+        if suffix in ('.js', '.jsx'):
+            stem = path[:-len(suffix)]
+            candidates += [stem + ext for ext in ('.ts', '.tsx', '.d.ts')]
+    else:
+        candidates = [stem + ext for stem in (path, path + '/index')
+                      for ext in ('.ts', '.tsx', '.js', '.jsx', '.d.ts', '.json')]
+    matches = catalog.intersection(candidates)
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+def imported_address_receipts(data, evidence, catalog, pages):
+    """Select existing map receipts for the visible imports omitted from the parent page."""
+    catalog = set(catalog)
+    missing = {p for c in _visible_calls(data, evidence, check_columns=True) if (p := _import_file(c, catalog))
+               and p not in data['sources']}
+    receipts = []
+    for page in pages:
+        if missing.intersection(page['files']) and not page.get('superseded') and page['receipt'] not in receipts:
+            receipts.append(page['receipt'])
+            if len(receipts) == 16:
+                break
+    return receipts
+
+
+def checked_address_maps(s, sid, receipts, *, skip_stale=False):
+    """Load only committed task maps. The later governed read must match the target hash."""
+    from context_manager import InvalidUpdate
+    from repository_tools import RepositoryReceiptStale, record_by_id
+    if (not isinstance(receipts, list) or len(receipts) > 16
+            or not all(isinstance(rid, str) for rid in receipts) or len(set(receipts)) != len(receipts)):
+        raise InvalidUpdate('Invalid import address map receipts')
+    maps = {}
+    for rid in receipts:
+        try:
+            row = record_by_id(s, sid, rid)
+        except RepositoryReceiptStale:
+            if skip_stale:
+                continue
+            raise
+        if row['operation']['kind'] != 'static_map' or row['result']['status'] != 'ok':
+            raise InvalidUpdate('Import address requires a successful static map')
+        result = row['result']
+        exports = [n for n in result['graph']['nodes'] if n.get('named_export')]
+        maps[rid] = {'graph': {'nodes': exports}, 'versions': result['versions']}
+    return maps
+
+
+def visible_call_targets(data, evidence, catalog, limit=16, *, imported_maps=None):
+    """Navigation addresses only. An unresolved graph edge always remains unresolved."""
+    catalog = set(catalog)
     nodes = {n['id']: n for n in data['graph']['nodes'] if n['path'] in catalog}
+    exports = {}
+    if imported_maps is not None:
+        for mapping in [data, *imported_maps]:
+            for node in mapping['graph']['nodes']:
+                path, name = node['path'], node.get('named_export')
+                if name and path in catalog:
+                    exports.setdefault((path, name), set()).add((node['id'], node['line'], mapping['versions'][path]))
     addresses = []
     seen = set()
-    for call in data['graph']['calls']:
-        if not any(lo <= call['line'] <= hi for lo, hi in spans.get(call['path'], ())):
-            continue
+    for call in _visible_calls(data, evidence, check_columns=imported_maps is not None):
         target = nodes.get(call.get('target'))
-        if target is None or target['id'] in seen:
+        if target is not None:
+            address = {'name': target['name'], 'path': target['path'], 'line': target['line']}
+        else:
+            path = _import_file(call, catalog) if exports else None
+            options = exports.get((path, call['named_import']['name'])) if path else None
+            if not options or len(options) != 1:
+                continue
+            _, line, digest = next(iter(options))
+            address = {'name': call['named_import']['name'], 'path': path, 'line': line,
+                       'target_sha256': digest}
+        key = (target['id'] if imported_maps is None else
+               (call['path'], call['line'], address['path'], address['line'], address['name']))
+        if key in seen:
             continue
-        seen.add(target['id'])
-        addresses.append({'caller_path': call['path'], 'caller_line': call['line'],
-                          'name': target['name'], 'path': target['path'], 'line': target['line']})
+        seen.add(key)
+        addresses.append(dict(caller_path=call['path'], caller_line=call['line'], **address))
         if len(addresses) >= limit:
             break
     return addresses

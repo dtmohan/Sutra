@@ -250,7 +250,7 @@ def dispatch(s,meta,workspace,root,request,provider=None):
         system=CODER_SYSTEM;payload.update(mode=request.get('mode','review'),workspace=str(workspace),execution=st['execution'],
             source_versions={k:v['sha256'] for k,v in files_at(s,session,workspace).items()})
         if payload['mode']=='project_patch':
-            payload['project_patch_version']=1
+            payload['project_patch_version']=2
         if 'test_target' in request:
             payload['test_target'] = request['test_target']
         schema=coding_schema(payload)
@@ -571,7 +571,7 @@ REQUEST_ENVIRONMENT = frozenset((
     'SUTRA_ENGINE_MODELS', 'SUTRA_ENGINE_ONLY', 'SUTRA_ENGINE_PYTHON', 'SUTRA_ENGINE_REGISTRY', 'SUTRA_ENGINE_APPROVALS',
     'SUTRA_ENGINE_CONTEXT',
     'SUTRA_STRATA_PORT', 'SUTRA_STRATA_MODEL', 'SUTRA_STRATA_MODELS', 'SUTRA_STRATA_ONLY', 'SUTRA_CAPABILITIES_MODE',
-    'SUTRA_CAPABILITY_AUTHORIZATION', 'SUTRA_BROWSER_AUTHORIZATION',
+    'SUTRA_CAPABILITY_AUTHORIZATION', 'SUTRA_BROWSER_AUTHORIZATION', 'SUTRA_BRANCH_AUTHORIZATION',
     'SUTRA_RUNTIME_DIR', 'SUTRA_MEMORY_OWNERSHIP', 'SUTRA_WORKSPACE_ALLOCATION',
     'KARMA_STORAGE_LIMIT_MIB', 'SUTRA_LOGIT_SENSOR', 'SUTRA_ACTIVITY',
     'SUTRA_THINKING', 'SUTRA_CHILD_THINKING', 'KARMA_NODE', 'KARMA_TYPESCRIPT', 'SUTRA_RAM_CACHE_MIB',

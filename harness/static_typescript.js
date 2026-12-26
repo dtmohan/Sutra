@@ -61,7 +61,14 @@ function name(n){
 for(const s of program.getSourceFiles())if(files.has(s.fileName)){
  functions.set(id(s),{id:id(s),name:'<module>',kind:'module',...loc(s)});
  const visit=n=>{
-  if(isFunction(n)&&n.body)functions.set(id(n),{id:id(n),name:name(n),kind:'function',...loc(n)});
+  if(isFunction(n)&&n.body){
+   const node={id:id(n),name:name(n),kind:'function',...loc(n)};
+   // A direct named export can provide a navigation address across map pages.
+   if(ts.isFunctionDeclaration(n)&&n.name&&ts.isSourceFile(n.parent)&&
+      n.modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword)&&
+      !n.modifiers.some(m=>m.kind===ts.SyntaxKind.DefaultKeyword))node.named_export=n.name.text;
+   functions.set(id(n),node);
+  }
   if(ts.isCallExpression(n))calls.push(n);
   if((ts.isImportDeclaration(n)||ts.isExportDeclaration(n))&&n.moduleSpecifier&&ts.isStringLiteral(n.moduleSpecifier)){
    const resolved=ts.resolveModuleName(n.moduleSpecifier.text,s.fileName,options,host).resolvedModule;
@@ -115,7 +122,20 @@ const rows=calls.map(c=>{
  const badSource=rawDiagnostics.some(d=>d.file===c.getSourceFile()&&d.category===ts.DiagnosticCategory.Error&&d.start>=expr.getStart()&&d.start<expr.end);
  const target=projectTarget&&!badSource?id(declaration):null;
  let reason=target?'Compiler resolved a project declaration':badSource?'Compiler diagnostic on callee binding':declaration?'Declaration outside supplied project snapshot':'Dynamic, parameter, mutable or unsupported callee';
- return {id:'c'+hash([logical(c),c.getStart(c.getSourceFile()),c.end]).slice(0,16),source:id(containing),target,expression:expr.getText(c.getSourceFile()),relation:target?'static_call_reference':'unresolved',reason,...loc(c)};
+ const row={id:'c'+hash([logical(c),c.getStart(c.getSourceFile()),c.end]).slice(0,16),source:id(containing),target,expression:expr.getText(c.getSourceFile()),relation:target?'static_call_reference':'unresolved',reason,...loc(c)};
+ if(!target&&!badSource&&ts.isIdentifier(expr)&&symbol?.declarations?.length===1){
+  const binding=symbol.declarations[0];
+  if(ts.isImportSpecifier(binding)&&!binding.isTypeOnly&&!binding.parent.parent.isTypeOnly){
+   const declaration=binding.parent.parent.parent;
+   const specifier=declaration.moduleSpecifier.text;
+   const missingModule=rawDiagnostics.some(d=>d.code===2307&&d.file===c.getSourceFile()&&
+     d.start===declaration.moduleSpecifier.getStart());
+   if(missingModule&&typeof specifier==='string'&&(specifier.startsWith('./')||specifier.startsWith('../'))){
+    row.named_import={specifier,name:(binding.propertyName||binding.name).text};
+   }
+  }
+ }
+ return row;
 });
 const libraryHashes=Object.fromEntries([...libs].map(([p,t])=>[path.basename(p),crypto.createHash('sha256').update(t).digest('hex')]));
 process.stdout.write(JSON.stringify({profile:'typescript-program-v2',compiler:ts.version,compiler_options:options,library_hashes:libraryHashes,nodes:[...functions.values()],calls:rows,module_dependencies:moduleDependencies,diagnostics,diagnostic_count:diagnosticCount,diagnostics_truncated:diagnosticCount>diagnostics.length,analysis_ms:performance.now()-started,limitations:['Static declaration references do not prove runtime dispatch or execution.','Only supplied modules and explicit safe config options resolve; no plugins, package loading or emit.','Binding errors invalidate affected calls; other diagnostics remain visible.']}));

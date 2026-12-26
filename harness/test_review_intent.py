@@ -66,13 +66,33 @@ class ReviewIntentTests(unittest.TestCase):
                 self.assertNotIn('report', chat.schema(p)['properties'])
 
     def test_malformed_version_cannot_select_a_new_presentation_contract(self):
-        for version in (None, True, False, 0, -1, 2, '1', {}, []):
+        for version in (None, True, False, 0, -1, 3, '1', {}, []):
             with self.subTest(version=version):
                 p = packet(review_intent_version=version)
                 with self.assertRaisesRegex(InvalidUpdate, 'review presentation intent'):
                     review_report.brief(p)
                 with self.assertRaisesRegex(InvalidUpdate, 'review presentation intent'):
                     chat.schema(p)
+
+    def test_focused_implementation_review_enters_prose_flow_on_new_requests_only(self):
+        from review_context import query
+        for request in ('Review what the server actually does when the same chart request hits its result cache.',
+                        'Trace how our parser handles an incomplete record.',
+                        'Inspect the worker behavior when a job is interrupted.'):
+            with self.subTest(request=request):
+                p = packet(request)
+                p['contract']['constraints'].update(edits_allowed=False, tests_allowed=False,
+                                                    network_allowed=False, dependencies_allowed=False)
+                p.update(review_report.intent_packet(p['contract'], request))
+                self.assertEqual(review_report.brief(p)['kind'], 'implementation')
+                self.assertTrue(chat.prose_review_supported(p))
+                self.assertNotIn('Architecture overview:', query(p))
+                self.assertFalse(review_report.requested(dict(p, review_intent_version=1)))
+        for request in ('What is a cache?', 'Review this document when you have time.',
+                        'Explain how a server works in general.', 'Trace the invoice when the client pays.'):
+            with self.subTest(request=request):
+                p = packet(request)
+                self.assertEqual(review_report.intent_packet(p['contract'], request)['review_intent_version'], 1)
 
     def test_legacy_generic_schema_and_model_packet_match_released_0541_recipe(self):
         # These synthetic hashes were computed with the released 0.54.1 runtime.

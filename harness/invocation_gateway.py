@@ -202,6 +202,13 @@ class InvocationLedger(GovernedContext):
                     elif role == 'architect':
                         from architecture_role import request_check
                         request_check(self, session, payload)
+                        if payload.get('discovery_bridge') and self.db.execute(
+                                "SELECT 1 FROM invocations i JOIN deliveries d ON d.id=i.delivery_id "
+                                "WHERE i.session=? AND json_extract(i.record_json,'$.role')='architect' "
+                                "AND json_extract(d.payload_json,'$.discovery_key')=? "
+                                "AND json_type(d.payload_json,'$.discovery_bridge') IS NOT NULL LIMIT 1",
+                                (session, payload['discovery_key'])).fetchone():
+                            raise InvalidUpdate('This discovery bridge already has a registered reply')
                         if payload.get('evidence_discovery_version') == 4 and payload.get('memory_budget') != envelope['budget_profile']:
                             raise InvalidUpdate('Discovery context budget differs from provider')
                         prefix = (context_measurement or {}).get('prefix_reuse')

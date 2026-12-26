@@ -74,8 +74,9 @@
   dependency recognition; it does not add files to an executable test snapshot.
   Test confirmation lists the snapshot contents. The separate worktree profile
   supports a clean Git checkout on macOS, up to 256 tracked regular files and
-  16 MiB of project data. It stages exact replacements in two to eight named
-  Python files and runs fixed unittest discovery under `tests/`. Network and
+  16 MiB of project data. A grant names two to eight Python files. The approved
+  diff can change one or more of them. The runner stages that diff and runs
+  fixed unittest discovery under `tests/`. Network and
   project writes are denied during the test process.
 - Audit verification still scans the full chain on reopening a ledger or after
   database changes. Repeated checks on the same unchanged connection reuse the
@@ -157,6 +158,8 @@ The reported capability-to-architecture sequence now reaches the governed source
 - Only a typed output-exhaustion error can trigger the compact-output repair. Missing stream completion, network errors and resource waits cannot trigger it.
 - A repair needs an existing attempt and all task, context, source and resource checks. It does not increase the output reserve, drop constraints or refund the failed call. At most one output-limit repair occurs in a review run; user-selected On/default modes do not get this automatic retry.
 - Sparse source or an exhausted task allocation still limits the report. A brief, evidence-limited report is preferable to invented coverage. Reviewers can remove unsupported claims or withhold publication.
+
+For JavaScript and TypeScript reviews, Sutra can check the precedence of a named field in a cited object return such as `{value: saved.value ?? newValue.value}`. It publishes the two alternatives from that expression. An ambiguous return or incomplete source can leave the field unresolved. This check depends on recognizing the field in the review text. It does not establish what ran inside a called function, how long the computation took, or whether an optimization is safe.
 
 The first live 0.29.1 run completed but manual review found unsupported claims that the same qwen3:4b model also approved. The final prompts clarify unresolved-call counts and distinguish task permissions from project behavior. This is a prompt improvement, not a deterministic semantic verifier; same-weight review may repeat the writer's mistakes.
 

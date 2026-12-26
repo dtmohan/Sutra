@@ -29,7 +29,7 @@ def coding_schema(payload):
         targets = [target]
     if mode == 'project_patch':
         from evidence_admission import explicit_project_patch
-        if (type(payload.get('project_patch_version')) is not int or payload['project_patch_version'] != 1
+        if (type(payload.get('project_patch_version')) is not int or payload['project_patch_version'] not in (1, 2)
                 or payload['contract']['constraints'].get('project_patch_allowed') is not True
                 or explicit_project_patch(payload['request']) != {'operation': 'project_patch', 'paths': targets}):
             raise InvalidUpdate('Project patch differs from the approved request')

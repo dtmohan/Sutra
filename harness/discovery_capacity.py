@@ -73,6 +73,7 @@ def _physical_output(budget):
 def _writer(s, parent, data, budget):
     import chat_runtime as chat
     import review_context as context
+    from conversation_memory import ConversationContextExceeded
     from review_role import constraint_rows
 
     packet = copy.deepcopy(parent)
@@ -97,24 +98,34 @@ def _writer(s, parent, data, budget):
             raise ContextBudgetExceeded('No source excerpt fits the writer planning view')
         context.evidence(packet, data)
         packet['facts'] = chat.facts(data['graph'], packet['sites'])
-        # Never materialize new memory or retire mandatory conversation pins.
-        packet['memory'] = chat.conversation_pages(s, packet, budget, mandatory_only=True)
-        schema = chat.schema(packet)
-        probe = dict(packet, repair={'errors': ['x' * 140] * 2})
-        charge = budget.charge(chat.SYSTEM, probe, schema)
-        required = charge + budget.response_reserve
-        physical = _physical(required, budget)
         minimum_view = packet['map_bytes'] == 512 and packet['excerpt_bytes'] == 64
-        if physical is not False or minimum_view:
-            return packet, {'input_charge': charge, 'output_reserve': budget.response_reserve,
-                'required_units': required, 'financial_fits': required <= budget.input_limit,
-                'financial_limit_units': budget.input_limit,
-                'physical_fit': physical, 'physical_method': 'conservative_wire_bound',
-                'physical_context_tokens': budget.context_limit,
-                'physical_output_reserve': _physical_output(budget),
-                'packet_hash': sha(canonical(probe)), 'schema_hash': sha(canonical(schema)),
-                'excerpt_files': len(packet['excerpts']),
-                'excerpt_bytes': sum(len(t.encode()) for t in packet['excerpts'].values())}
+        try:
+            # This pager measures the whole trial packet while keeping mandatory history.
+            packet['memory'] = chat.conversation_pages(s, packet, budget, mandatory_only=True)
+        except ConversationContextExceeded as exc:
+            if (minimum_view or budget.context_profile != 1
+                    or exc.budget['required_context'] <= budget.context_limit):
+                raise
+            # The pager can detect the same legacy window overflow before the
+            # final charge below. Start the next reduction at the size of the
+            # map actually supplied, avoiding repeated trials of the same view.
+            packet['map_bytes'] = max(512, min(packet['map_bytes'], len(canonical(packet['workspace_map']).encode())))
+        else:
+            schema = chat.schema(packet)
+            probe = dict(packet, repair={'errors': ['x' * 140] * 2})
+            charge = budget.charge(chat.SYSTEM, probe, schema)
+            required = charge + budget.response_reserve
+            physical = _physical(required, budget)
+            if physical is not False or minimum_view:
+                return packet, {'input_charge': charge, 'output_reserve': budget.response_reserve,
+                    'required_units': required, 'financial_fits': required <= budget.input_limit,
+                    'financial_limit_units': budget.input_limit,
+                    'physical_fit': physical, 'physical_method': 'conservative_wire_bound',
+                    'physical_context_tokens': budget.context_limit,
+                    'physical_output_reserve': _physical_output(budget),
+                    'packet_hash': sha(canonical(probe)), 'schema_hash': sha(canonical(schema)),
+                    'excerpt_files': len(packet['excerpts']),
+                    'excerpt_bytes': sum(len(t.encode()) for t in packet['excerpts'].values())}
         # Only a legacy physical-window failure reduces this planning view.
         # Financial shortage and an inconclusive exact-window bound do not.
         if packet['map_bytes'] > 512:

@@ -68,5 +68,119 @@ function visit(node) {
   }
   ts.forEachChild(node, visit);
 }
-visit(sf);
-process.stdout.write(JSON.stringify(answer));
+
+// Read a simple property path without copying comments or accepting a call with side effects.
+function memberPath(node) {
+  while (ts.isParenthesizedExpression(node)) node = node.expression;
+  if (ts.isIdentifier(node)) return node.text;
+  if (!ts.isPropertyAccessExpression(node) || !ts.isIdentifier(node.name)) return;
+  const base = memberPath(node.expression);
+  if (base) return base + (node.questionDotToken ? '?.' : '.') + node.name.text;
+}
+
+// In { ...x, key: value } the explicit assignment wins. A later spread or
+// unknown computed key can replace any earlier assignment in this object.
+function effectiveAssignments(object) {
+  const seen = new Set();
+  const assignments = [];
+  let uncertain = false;
+  for (let i = object.properties.length - 1; i >= 0; --i) {
+    const property = object.properties[i];
+    const key = property.name;
+    if (!key || !(ts.isIdentifier(key) || ts.isStringLiteral(key) || ts.isNumericLiteral(key))) {
+      uncertain = true;
+      continue;
+    }
+    if (seen.has(key.text)) continue;
+    seen.add(key.text);
+    if (!/^[A-Za-z_$][\w$]*$/.test(key.text) || key.text === '__proto__') continue;
+    if (ts.isPropertyAssignment(property))
+      assignments.push({name:key.text, value:property.initializer, node:property, uncertain});
+    else if (ts.isShorthandPropertyAssignment(property))
+      assignments.push({name:key.text, value:key, node:property, uncertain});
+  }
+  return assignments.reverse();
+}
+
+function returnScope(statement) {
+  const guards = [];
+  for (let child = statement, parent = statement.parent; parent; child = parent, parent = parent.parent) {
+    if (ts.isFunctionLike(parent)) {
+      const name = parent.name || (ts.isVariableDeclaration(parent.parent) && parent.parent.name);
+      return {function: name && ts.isIdentifier(name) ? name.text : '', guards:guards.reverse()};
+    }
+    if (ts.isBlock(parent)) continue;
+    // Don't infer the outcome of a switch, a loop or a finally handler.
+    if (!ts.isIfStatement(parent) || guards.length >= 4) return;
+    const expr = parent.expression.getText(sf);
+    if (!expr || expr.length > 140 || /[\x00-\x1f\x7f]/.test(expr)) return;
+    guards.push(child === parent.thenStatement ? expr : '!(' + expr + ')');
+  }
+}
+
+function returnFields() {
+  const facts = [];
+  const unresolved = new Set();
+  let overflow = false;
+  function readObject(object, path, scope, returnLine, uncertain = false) {
+    if (path.length >= 8) { overflow = true; return; }
+    const assignments = effectiveAssignments(object);
+    const direct = Object.create(null);
+    for (const entry of assignments) {
+      const value = memberPath(entry.value);
+      // Omit an oversized sibling map rather than selecting arbitrary siblings.
+      if (!entry.uncertain && value && value.length <= 128) direct[[...path, entry.name].join('.')] = value;
+    }
+    const siblings = Object.keys(direct).length <= 16 ? direct : {};
+    for (const entry of assignments) {
+      const field = [...path, entry.name];
+      const name = field.join('.');
+      let expr = entry.value;
+      while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+      if (ts.isObjectLiteralExpression(expr)) {
+        readObject(expr, field, scope, returnLine, uncertain || entry.uncertain);
+      } else if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
+        const preferred = memberPath(expr.left), fallback = memberPath(expr.right);
+        if (uncertain || entry.uncertain || !preferred || !fallback || Math.max(preferred.length, fallback.length, name.length) > 128) {
+          if (name.length <= 128) unresolved.add(name);
+          continue;
+        }
+        if (preferred === fallback) continue;
+        if (facts.length >= 32) { overflow = true; return; }
+        facts.push({...scope, field:name, preferred, fallback, direct:siblings,
+                    line:sf.getLineAndCharacterOfPosition(entry.node.getStart(sf)).line, return_line:returnLine});
+      }
+    }
+  }
+  function scan(node) {
+    if (overflow) return;
+    if (ts.isReturnStatement(node) && node.expression) {
+      let expr = node.expression;
+      while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+      const scope = returnScope(node);
+      // A clipped tail after a completed return is common in source receipts.
+      // Reject parse errors through this return and an unterminated return at EOF.
+      const endToken = node.getLastToken(sf);
+      if (ts.isObjectLiteralExpression(expr) && endToken &&
+          (node.end < sf.text.trimEnd().length || endToken.kind === ts.SyntaxKind.SemicolonToken) &&
+          !sf.parseDiagnostics.some(d => d.start < node.end ||
+            (d.start === node.end && endToken.kind !== ts.SyntaxKind.SemicolonToken))) {
+        // Receipts sometimes begin at a return inside a function. If its
+        // enclosing control flow is missing, identify candidates for follow-up
+        // without asserting that this expression determines the function result.
+        readObject(expr, [], scope, sf.getLineAndCharacterOfPosition(node.getStart(sf)).line, !scope);
+      }
+    }
+    ts.forEachChild(node, scan);
+  }
+  scan(sf);
+  if (overflow || unresolved.size > 32) return {status:'incomplete', facts:[], unresolved:[]};
+  return {status:sf.parseDiagnostics.length ? 'incomplete' : 'parsed', facts, unresolved:[...unresolved]};
+}
+
+if (input.operation === 'return_fields') {
+  process.stdout.write(JSON.stringify(returnFields()));
+} else {
+  visit(sf);
+  process.stdout.write(JSON.stringify(answer));
+}

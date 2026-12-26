@@ -443,9 +443,32 @@ def _mark_expanded_recall(p, provider):
         p['expanded_context_recall_bytes'] = limit
 
 
+def _branch_measurement(s, sid, fid, workspace, prompt):
+    from orchestration_flow import info
+    from branch_review import checked_receipt
+    flow, data = info(s, fid)
+    if flow['workspace'] != str(workspace) or flow['prompt'] != prompt or (data.get('binding') or {}).get('session') != sid:
+        raise InvalidUpdate('Branch observation belongs to a different workspace request')
+    saved = checked_receipt(s, fid, data, workspace=workspace)
+    if not saved:
+        raise InvalidUpdate('The branch observation cannot be verified')
+    evidence = saved['evidence']
+    return {'flow_id': fid, 'receipt_id': saved['id'], 'status': evidence['status'],
+            'summary': evidence['summary'], 'method': evidence.get('method')}
+
+
 def request_check(s,sid,p,*,prose_source=False):
+    if 'branch_measurement' in p:
+        measurement = p['branch_measurement']
+        if not isinstance(measurement, dict) or measurement != _branch_measurement(
+                s, sid, measurement.get('flow_id'), Path(p['workspace']), p['request']):
+            raise InvalidUpdate('The review packet contains an unbound branch observation')
     from review_reasoning import check
     check(p, synthesis=True)
+    if ('bridge_exchange' in (p.get('discovery_coverage') or {})
+            and (p.get('evidence_discovery_version') != 4
+                 or (p.get('evidence_discovery') or {}).get('complete') is not True)):
+        raise InvalidUpdate('The reader reply requires a completed evidence discovery checkpoint')
     if 'review_intent_version' in p:
         report.brief(p)  # Validate the host-bound genre before schema or publication.
     if 'review_judgment_version' in p and (type(p['review_judgment_version']) is not int or p['review_judgment_version'] != 1):
@@ -784,12 +807,12 @@ def answer(s,meta,workspace,root,request,provider=None,review_provider=None):
     sid=meta['active'];prompt=request.get('prompt','');models=request.get('models');mode=request.get('tier','auto')
     if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 1800:
         raise InvalidUpdate('Prompt must be 1..1800 characters')
-    intent_packet = {'contract': s.pinned(sid), 'request': prompt, 'review_intent_version': 1}
+    intent_packet = report.intent_packet(s.pinned(sid), prompt)
     adapter = KarmaAdapter()
     def route(sources, selected, unresolved=0):
         return adapter.route(prompt, models, mode, {
             'source_files': sources, 'selected_files': selected, 'unresolved_calls': unresolved,
-            **({'review_intent': 'architecture'} if intent_packet.get('review_intent_version') == 1
+            **({'review_intent': 'architecture'} if intent_packet.get('review_intent_version') in (1, 2)
                and report.requested(intent_packet) else {})})
     route(0, 0)  # Validate user configuration without touching source.
     import orchestration as machine
@@ -940,17 +963,28 @@ def answer(s,meta,workspace,root,request,provider=None,review_provider=None):
         from review_discovery import advance
         p['evidence_discovery_version'] = 4
         discovery = advance(s, sid, p, data, root, discoverer, real, writer_provider=provider,
-                            targeted='questions' if prose_review else False)
-        if not discovery['complete'] or (discovery.get('token_usage') or {}).get('total_calls', 0):
+                            targeted='questions' if prose_review else False,
+                            mapped_pages=meta.get('auto', {}).get('pages', ()))
+        if not discovery['complete'] or request.get('_offer_branch_check') or (discovery.get('token_usage') or {}).get('total_calls', 0):
             # A final architect decision still ends this bridge unit. The next
             # step loads its committed completion before drafting the report.
-            return {'evidence_discovery_pending': discovery['checkpoint'],
-                    'route': choice, 'token_usage': discovery.get('token_usage')}
+            pending = {'evidence_discovery_pending': discovery['checkpoint'],
+                       'route': choice, 'token_usage': discovery.get('token_usage')}
+            if discovery.get('bridge_status'):
+                pending['discovery_bridge_status'] = discovery['bridge_status']
+                if discovery['bridge_status'] == 'rejected':
+                    exchange = p.get('discovery_coverage', {}).get('bridge_exchange', {})
+                    reason = exchange.get('rejection', {}).get('code')
+                    if reason in ('already_supplied', 'already_acquired'):
+                        pending['discovery_bridge_reason'] = reason
+            return pending
         data['followups'] = discovery['followups']
         followup_usage = discovery.get('token_usage')
     elif reader and report.requested(p):
         from review_followup import expand
         data['followups'], followup_usage = expand(s, sid, p, data, root, reader, real)
+    if request.get('_branch_receipt_flow'):
+        p['branch_measurement'] = _branch_measurement(s, sid, request['_branch_receipt_flow'], workspace, prompt)
     if request.get('context_recall'):
         _retained_recall(s, sid, p, provider, request['context_recall'])
     import report_review

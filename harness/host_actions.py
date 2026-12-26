@@ -153,12 +153,13 @@ def proposed_edit(workspace, constraints, action, payload, *, read_scope=None):
 
 
 def project_changes(workspace, constraints, edits, payload, read_scope):
+    from project_worktree import within_write_grant
     targets = [item['target'] for item in edits]
     if (constraints.get('project_patch_allowed') is not True or read_scope != ['.']
-            or len(targets) < 2 or sorted(targets) != constraints['allowed_paths']
+            or not within_write_grant(targets, constraints['allowed_paths'])
             or constraints.get('network_allowed') is not False
             or constraints.get('dependencies_allowed') is not False):
-        raise InvalidUpdate('Patch must change each approved Python target exactly once in an isolated worktree')
+        raise InvalidUpdate('Patch must change one or more distinct approved Python targets in an isolated worktree')
     return [proposed_edit(workspace, dict(constraints, edits_allowed=True), edit,
                           payload, read_scope=read_scope) for edit in sorted(edits, key=lambda item: item['target'])]
 

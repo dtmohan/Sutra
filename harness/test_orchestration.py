@@ -595,7 +595,7 @@ class OrchestrationTests(unittest.TestCase):
                 p=Conversation('small',lambda r,p:r.update(intent='workspace',escalation_reason='reasoning_capacity',
                     workspace_request={'operation':'read','scope':'workspace','paths':[]}))
             else:
-                p=Child('large') if stage=='subagent' else Review('large')
+                p=Child('small') if stage=='subagent' else Review('large')
                 p.budget=__import__('paging').Budget(32768,4096,256)
             self.models.append((stage,p));return p
         self.provider=provider
@@ -613,6 +613,9 @@ class OrchestrationTests(unittest.TestCase):
         for stage,p in self.models:
             if stage not in ('subagent','synthesis'):continue
             packet=p.payloads[0]
+            if stage == 'subagent':
+                self.assertEqual(packet['route']['signals']['review_stage'], 'partition_evidence')
+                self.assertEqual(packet['route']['tier'], 'low')
             if packet.get('review_protocol') == 2:
                 self.assertTrue(packet['source_evidence'])
                 self.assertEqual(packet['contract'], contract)

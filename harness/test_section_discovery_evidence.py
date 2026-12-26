@@ -1,9 +1,12 @@
 """Section evidence preserves earlier scoped reads across disjoint windows."""
 import json
+import copy
 import unittest
+from unittest.mock import patch
 
 from paging import Budget, PageFault
 from context_manager import InvalidUpdate
+from invocation_gateway import InvocationLedger
 import review_budget
 import review_discovery
 import section_synthesis
@@ -17,6 +20,59 @@ class SectionDiscoveryEvidenceTests(unittest.TestCase):
     step = fixture.DiscoveryToolTests.step
     until = fixture.DiscoveryToolTests.until
     discover = fixture.DiscoveryToolTests.discover
+
+    def test_accepted_question_follows_its_read_across_reload_into_flow_writer(self):
+        (self.ws / 'part0.py').write_text(
+            "def launch():\n    return enrich(2)\n" + "\n" * 80
+            + "def enrich(value):\n    return value*3\n\nlaunch()\n")
+        self.actions = [{'kind': 'read', 'target': 'part0.py', 'line': 83}, {'kind': 'report'}]
+        current = self.until('SYNTHESIS')
+        advance = review_discovery.advance
+        def questions(*args, **kwargs):
+            kwargs['targeted'] = 'questions'
+            result = advance(*args, **kwargs)
+            self.captured.append((copy.deepcopy(args[2]), result))
+            return result
+        with patch.object(review_discovery, 'advance', side_effect=questions):
+            for _ in range(12):
+                current = self.step(current)
+                source, result = self.captured[-1]
+                if result['complete']:
+                    break
+                if len(self.calls) == 1 and self.tier == 'low':
+                    self.s.close()
+                    self.s = InvocationLedger(self.root / 'state.sqlite')
+                    self.tier = 'high'
+        self.assertEqual(result['checkpoint']['stop_reason'], 'evidence_complete')
+        sid = self.meta['active']
+        before = review_budget.usage(self.s, sid)
+        source = dict(source, excerpts={})
+        evidence = section_synthesis._inventory(self.s, sid, 'writer', source, 12)
+        links = section_synthesis._question_links(evidence)
+        [link] = links
+        self.assertEqual(link['symbol'], 'enrich')
+        self.assertIn('caller and callee', link['question'])
+        self.assertIn('return enrich(2)', evidence[link['caller']]['text'])
+        self.assertIn('return value*3', evidence[link['callee']]['text'])
+        groups = [section_synthesis._rank_prose(evidence, i, source['request'], version=12) for i in range(3)]
+        plan = {'version': 12, 'draft_mode': 'sectioned', 'sections': groups, 'question_links': links}
+        packet = section_synthesis._packet(source, evidence, plan, 1, 'section_writer', 0,
+                                           vars(Budget(16384, 1536, 256)))
+        view = json.loads(section_synthesis.messages('section_writer', packet)[1]['content'])
+        self.assertEqual(view['question_links'], links)
+        self.assertEqual(groups[1][:2], [link['caller'], link['callee']])
+        self.assertTrue({link['caller'], link['callee']} <= view['evidence'].keys())
+        self.assertLessEqual(len(view['evidence']), 4)
+        self.assertFalse(section_synthesis._question_links(
+            section_synthesis._inventory(self.s, sid, 'writer', source, 11)))
+        records = review_discovery.checkpoint_receipts(self.s, sid, source, include_questions=True)
+        [followup] = [record for record in records if 'question_read' in record]
+        followup['question_read']['target_sha256'] = '0' * 64
+        with patch('review_discovery.checkpoint_receipts', return_value=records):
+            self.assertFalse(section_synthesis._question_links(
+                section_synthesis._inventory(self.s, sid, 'writer', source, 12)))
+        self.assertEqual(before, review_budget.usage(self.s, sid))
+        self.assertTrue(self.s.audit_valid())
 
     def test_flow_section_recalls_earlier_implementation_from_same_file(self):
         source = self.ws / 'part0.py'
@@ -56,6 +112,31 @@ class SectionDiscoveryEvidenceTests(unittest.TestCase):
 
 
 class ProseEvidenceRankingTests(unittest.TestCase):
+    def test_read_attribution_needs_an_unambiguous_caller_and_question(self):
+        address = {'caller_path': 'c.py', 'caller_line': 1, 'path': 'f.py', 'line': 4, 'name': 'fetch'}
+        packet = {'discovery_question_version': 1, 'visible_call_targets': [address],
+                  'evidence': [{'path': 'c.py', 'id': 'p', 'line': 1, 'text': 'a = fetch()\nb = fetch()'}]}
+        proposal = {'tool': {'kind': 'read', 'target': 'f.py', 'line': 4},
+                    'remaining': ['How is the key built?', 'When does fetch run?']}
+        self.assertEqual(review_discovery._question_read(packet, proposal)['question'], 'When does fetch run?')
+        self.assertIsNone(review_discovery._question_read(packet, dict(proposal, remaining=['Why?', 'Which?'])))
+        self.assertIsNone(review_discovery._question_read(packet, dict(proposal, remaining=['fetch?', 'fetch why?'])))
+        packet['visible_call_targets'].append(dict(address, caller_line=2))
+        self.assertIsNone(review_discovery._question_read(packet, proposal))
+
+    def test_pair_too_large_skips_both_ends_and_keeps_independent_evidence(self):
+        evidence = {eid: {'path': eid + '.ts', 'start_line': 1, 'text': text}
+                    for eid, text in [('caller', 'return process();'), ('callee', 'long line\n' * 1500),
+                                      ('unrelated', 'return 7;')]}
+        link = {'question': 'What runs?', 'caller': 'caller', 'callee': 'callee', 'symbol': 'process'}
+        source = {'contract': {'constraints': {}}, 'workspace': '/workspace', 'request': 'Review this program.'}
+        plan = {'version': 12, 'draft_mode': 'sectioned', 'sections': [list(evidence)] * 3,
+                'question_links': [link]}
+        packet = section_synthesis._packet(source, evidence, plan, 1, 'section_writer', 0,
+                                           vars(Budget(6000, 1536, 256)))
+        self.assertEqual(list(packet['evidence']), ['unrelated'])
+        self.assertNotIn('question_links', packet)
+        self.assertEqual(plan['sections'][1], list(evidence))
     def test_earned_purpose_and_event_paths_survive_lexical_ranking(self):
         def span(path, line, text, target_role):
             return {'path': path, 'text': text, 'kind': 'discovery_read',

@@ -39,6 +39,23 @@ class QualityRoutingTests(unittest.TestCase):
                 self.assertEqual(result['tier'], 'low')
                 self.assertEqual(result['reason'], 'small-model first')
 
+    def test_auto_partitions_extract_on_low_and_parent_reasons_on_high(self):
+        signals = self.signals(100, 41, review_intent='architecture')
+        extract = dict(signals, review_stage='partition_evidence')
+        prompt = 'Audit the architecture of the whole repository.'
+        result = choose(prompt, self.models, 'auto', extract)
+        self.assertEqual((result['policy'], result['tier']), ('local-tier-routing-v4', 'low'))
+        self.assertEqual(result['reason'], 'source evidence extraction for assigned partition')
+        self.assertEqual(choose(prompt, self.models, 'auto', signals)['tier'], 'high')
+        self.assertEqual(choose(prompt, self.models, 'mid', extract)['tier'], 'mid')
+        self.assertEqual(choose(prompt, self.models, 'resource-mid', extract)['tier'], 'mid')
+
+    def test_stage_requires_a_recognised_bound_review_intent(self):
+        for signals in (self.signals(review_stage='partition_evidence'),
+                        self.signals(review_intent='architecture', review_stage='unsupported')):
+            with self.subTest(signals=signals), self.assertRaisesRegex(InvalidUpdate, 'review stage'):
+                choose(self.prompt, self.models, 'auto', signals)
+
     def test_fixed_tiers_keep_the_users_override(self):
         for mode in ('low', 'mid', 'high'):
             with self.subTest(mode=mode):

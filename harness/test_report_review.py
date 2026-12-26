@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 import test_chat
 from test_chat import Fake, MODELS
+from test_support import ENV, requires_typescript
 from test_model_identity import identity
 from context_manager import InvalidUpdate
 from paging import PageFault
@@ -76,6 +77,87 @@ class ReportReviewTests(unittest.TestCase):
         self.assertEqual(other.payloads[0]['handoff']['reviewer_id'],out['report_review']['reviewer_id'])
         self.assertNotIn(claim,json.dumps(other.payloads[0]['handoff']))
         self.assertEqual(other.payloads[0]['contract'],writer.payloads[0]['contract'])
+
+    @requires_typescript
+    def test_conditional_return_projection_reaches_report_flow_and_handoff(self):
+        source = """export function chart(cached, fresh) {
+  return {kp: {stability: cached.kp.stability ?? fresh.stability, now: fresh.now}};
+}
+"""
+        claim = 'The response always returns fresh stability on each cache hit.'
+        (self.ws/'route.ts').write_text(source)
+        handle(self.storage, self.ws, {'op': 'auto_new', 'goal': 'Review the route architecture.',
+                                       'roots': ['route.ts']})
+        self.meta = json.loads((self.storage/'workspace.json').read_text())
+        self.sid = self.meta['active']
+        import auto_review
+        with patch.dict('os.environ', ENV):
+            auto_review.step(self.s, self.meta, self.ws, self.storage, {'explain':False}, provider=Fake())
+            def draft(value, packet):
+                report = value['report']
+                report['overview'] = claim
+                report['flow'][0].update(description=claim, paths=['route.ts'])
+                report['next_steps'] = ['Test the returned stability because it is always fresh.']
+                value.update(answer=claim, summary=claim, remaining=[claim])
+
+            out = self.review(writer=Fake(fault=draft))
+            self.assertTrue(out['result']['admission']['admitted'], out)
+            publication = out['report_review']
+            result = out['result']['accepted_output']
+            self.assertTrue({'overview', 'flow/0', 'next_steps/0'} <= set(publication['return_claim_checks']))
+            self.assertEqual(publication['claim_reviews']['overview'][0]['verdict'], 'supported')
+            self.assertEqual(result['answer'], result['report']['overview'])
+            self.assertEqual(result['remaining'], result['report']['next_steps'])
+            self.assertIn('cached.kp.stability', result['answer'])
+            self.assertIn('fresh.stability', result['answer'])
+            self.assertNotIn('always fresh', out['report_markdown'])
+            self.assertIn('route.ts#L2', out['report_markdown'])
+            self.assertNotIn(claim, json.dumps(result))
+            self.assertNotIn(claim, json.dumps(out['review_flow_diagram']))
+            self.assertEqual('Starts the request.', result['report']['components'][0]['responsibility'])
+            self.assertEqual(self.s.load_result(self.sid, out['result']['invocation_id'])['report']['overview'], claim)
+            (self.storage/'workspace.json').write_text(json.dumps(self.meta))
+            restored = handle(self.storage, self.ws, {'op': 'state'})
+            self.assertEqual(restored['chat']['answer']['summary'], result['summary'])
+            successor = Fake('fixture-large')
+            self.ask('Explain chart inputs.', tier='high', provider=successor)
+            handoff = successor.payloads[0]['handoff']
+            self.assertEqual(handoff['summary_unverified'], result['summary'])
+            self.assertEqual(handoff['remaining_unverified'], result['remaining'])
+            self.assertTrue(self.s.verify_invocations(self.sid))
+
+    @requires_typescript
+    def test_legacy_publisher_uses_only_the_exact_quote_for_each_claim(self):
+        from model_identity import compare, unknown
+        from unittest.mock import Mock
+        quoted = 'function result(stored, fresh) { return {level: stored.level ?? fresh.level}; }'
+        source = {'workspace': '/fixture', 'excerpts': {'limits.ts': quoted + '\n'},
+                  'excerpt_locations': {'limits.ts': {'start_line': 15}}}
+        claim = 'The returned level is always fresh.'
+        untouched = 'The function uses both stored and fresh inputs.'
+        draft = {'report': {'overview': claim, 'components': [], 'flow': [
+            {'description': untouched, 'paths': ['limits.ts']}], 'strengths': [], 'risks': [], 'next_steps': []},
+            'answer': claim, 'summary': claim, 'remaining': [claim]}
+        selection = compare(unknown('writer'), unknown('reviewer'))
+        packet = {'candidate_id': 'writer', 'reviewer_selection': dict(selection, selection='fixture')}
+        reviewer = {'claims': {key: {'verdict': 'supported', 'reason': 'Reviewer agreed.', 'evidence': [
+            {'path': 'limits.ts', 'quote': text}]} for key, text in (
+                ('overview', quoted), ('flow/0', 'function result(stored, fresh)'))}}
+        ledger = Mock()
+        ledger.load_result.return_value = reviewer
+        ledger.db.execute.return_value.fetchone.side_effect = [
+            (json.dumps({'role': 'report_reviewer', 'delivery_id': 'delivery'}),), (json.dumps(packet),)]
+        with patch.dict('os.environ', ENV), \
+                patch.object(report_review, 'candidate', return_value=(draft, {}, source)), \
+                patch.object(report_review, 'request_check', return_value=draft) as checked:
+            published, audit = report_review.legacy_published(ledger, 'task', 'writer', 'reviewer')
+        checked.assert_called_once_with(ledger, 'task', packet)
+        self.assertEqual(audit['return_claim_checks'], ['overview'])
+        self.assertIn('stored.level', published['answer'])
+        self.assertIn('fresh.level', published['answer'])
+        self.assertNotIn(claim, json.dumps(published))
+        self.assertEqual(published['report']['flow'][0]['description'], untouched)
+        self.assertEqual(draft['remaining'], [claim])
 
     def test_legitimate_recursive_claim_can_be_retained_with_source_quote(self):
         source='def recur(n): return recur(n-1) if n else 0\n'

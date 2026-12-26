@@ -33,6 +33,7 @@ const documentFilePause=flow=>evidencePause(flow)&&flow.stop.evidence_bridge?.ta
   (flow.stop.evidence_bridge.required==='document_file'||/\.docx\b/i.test(flow.prompt||''));
 const settledWorktree=flow=>flow?.state==='DONE'&&flow.action_receipt?.kind===WORKTREE_PATCH;
 const settledBrowser=flow=>flow?.state==='DONE'&&typeof flow.browser_result?.markdown==='string'&&!!flow.browser_result.markdown.trim();
+const branchApprovalPause=flow=>flow?.state==='NEED_TOOL_APPROVAL'&&!!flow.branch_proposal;
 const browserApprovalPause=flow=>flow?.state==='NEED_TOOL_APPROVAL'&&!!flow.browser_proposal;
 const DOCUMENT_EVIDENCE=/^\s*(?:document|r[eé]sum[eé]|cv|cover[ -]+letter)[ \t]+text:[ \t]*\r?\n\s*\S/i;
 const WORKSPACE_EVIDENCE=/^(?:use this workspace[.!?]*|workspace files:[ \t]*\r?\n\s*\S[\s\S]*)$/i;
@@ -228,7 +229,7 @@ function install(vscode,context,deps){
   let armPromise,accessEpoch=0,armingStep='',armed,activeCancel,activeNativeChat,arming=false,running=false,selecting=false,lastRoute='',routing,reason='Open Sutra chat to talk. Choose workspace access on first use.';
   const memory=new NativeMemory(context);let lastCompaction;
   const tickets=new Map(),accessTickets=new Map(),completed=new Map(),changed=new vscode.EventEmitter();
-  const browserApprovals=new WeakMap();
+  const checkApprovals=new WeakMap();
   const enabled=()=>vscode.workspace.getConfiguration('karma').get('nativeEnabled',true);
   const authorization=deps.authorization;
   function modelInformation(){
@@ -444,8 +445,41 @@ function install(vscode,context,deps){
     assertCurrent(access,token);
     if(choice!=='Run browser checks')return undefined;
     const approval=Object.freeze({});
-    browserApprovals.set(approval,{proof,access,token});
+    checkApprovals.set(approval,{kind:'browser',proof,access,token});
     return {plan_digest:proof.plan_digest,browser_approval:approval};
+  }
+  async function approveBranch(flow,access,token){
+    assertCurrent(access,token);
+    if(assertArmed()!==access)throw new Error('Workspace permission changed before branch approval.');
+    const plan=flow.branch_proposal;
+    const plain=(value,max)=>typeof value==='string'&&value.length>0&&value.length<=max&&!/[\x00-\x1f\x7f\p{Cf}]/u.test(value);
+    if(!flow.flow_id||!flow.cursor||!flow.binding||!/^[a-f0-9]{64}$/.test(plan.plan_digest)||
+        !Array.isArray(plan.paths)||plan.paths.length!==2||!plan.paths.every(p=>plain(p,400))||
+        !Array.isArray(plan.scenarios)||!plan.scenarios.length||plan.scenarios.length>8||!plan.scenarios.every(v=>plain(v,500))||
+        !plain(plan.method,1400)||!plain(plan.caller,200)||!plain(plan.callee,200)||
+        plan.network_allowed!==false||plan.writes_allowed!==false||!Number.isSafeInteger(plan.timeout_ms)||plan.timeout_ms<=0)
+      throw new Error('Sutra did not receive a complete branch check proposal.');
+    const detail=[plan.method,`Trace ${plan.caller} and ${plan.callee}: ${plan.scenarios.join(', ')}.`,
+      `Source files: ${plan.paths.join(', ')}. Network and workspace writes are blocked.`,
+      `Time limit: ${plan.timeout_ms/1000} seconds. Plan SHA-256: ${plan.plan_digest}`].join('\n\n');
+    const choice=await vscode.window.showWarningMessage('Run this branch check?',{modal:true,detail},'Run branch check','Use source only');
+    assertCurrent(access,token);
+    if(choice!=='Run branch check')return;
+    const proof={version:1,plan_digest:plan.plan_digest,flow_id:flow.flow_id,cursor:flow.cursor,binding:structuredClone(flow.binding)};
+    const approval=Object.freeze({});
+    checkApprovals.set(approval,{kind:'branch',proof,access,token});
+    return {plan_digest:proof.plan_digest,branch_approval:approval};
+  }
+  function checkEvidence(kind,message,expectedAccess){
+    const handle=message?.[kind+'_approval'];
+    const approval=checkApprovals.get(handle);
+    if(!approval||approval.kind!==kind||message.op!=='orchestrate'||message.event!==kind+'_grant'||
+        approval.access!==expectedAccess||!isDeepStrictEqual(approval.proof,{version:1,plan_digest:message.plan_digest,
+          flow_id:message.flow_id,cursor:message.cursor,binding:message.binding}))
+      throw new Error('Execution requires the current Sutra chat confirmation.');
+    assertCurrent(approval.access,approval.token);
+    checkApprovals.delete(handle);
+    return approval.proof;
   }
   async function check(t,token){
     const st=await deps.request({op:'state',...t.flowScope},token);
@@ -816,9 +850,9 @@ function install(vscode,context,deps){
   async function flowEvent(flow,event,tier,token,extra,thinkForTurn,chatKey,stackChat,onFallback,onTicket){
     if(disposed)throw Object.assign(new Error('Sutra chat disconnected. The runner retains its request for reconnection.'),{code:'COORDINATOR_DETACHED'});
     const access=extra?.local_greeting?undefined:refreshAccess();
-    const models=extra?.local_greeting||['inspect','pending','recoverable_review','cancel','locate_document','browser_grant'].includes(event)?undefined:
+    const models=extra?.local_greeting||['inspect','pending','recoverable_review','cancel','locate_document','browser_grant','branch_grant','branch_decline'].includes(event)?undefined:
       await deps.configureModels(false,token,{tier,onFallback});
-    const workspaceStep=['step','resume','grant','capability_grant','browser_grant','restart_review','continue_parent_report','accept_provenance'].includes(event) && !classifying(flow);
+    const workspaceStep=['step','resume','grant','capability_grant','browser_grant','branch_grant','branch_decline','restart_review','continue_parent_report','accept_provenance'].includes(event) && !classifying(flow);
     if(workspaceStep){
       assertCurrent(access,token);
       assertArmed();
@@ -870,6 +904,10 @@ function install(vscode,context,deps){
     let seen=shownHostPhases.get(progress);if(!seen){seen=new Set();shownHostPhases.set(progress,seen);}
     const key=flow.flow_id+':'+flow.state;
     if(!seen.has(key)){seen.add(key);progress.report(new vscode.LanguageModelTextPart(label+'\n\n'));}
+    if(flow.discovery_bridge_status && typeof flow.progress==='string'){
+      const exchange=flow.flow_id+':discovery-bridge:'+flow.cursor;
+      if(!seen.has(exchange)){seen.add(exchange);progress.report(new vscode.LanguageModelTextPart(flow.progress+'\n\n'));}
+    }
   }
   function showPause(flow,audit,progress){
     const stop=flow.stop||{},failures=stop.failures||[];
@@ -1270,7 +1308,7 @@ function install(vscode,context,deps){
         stopPromise=new Promise(resolve=>setImmediate(resolve)).then(async()=>{
           if(disposed||deps.isDisconnecting?.())return;
           const ticket=currentRunnerTicket||interrupted;
-          if(!(ticket?.wholeTask||ticket?.event==='browser_grant')||typeof deps.cancelRequest!=='function')return;
+          if(!(ticket?.wholeTask||['browser_grant','branch_grant'].includes(ticket?.event))||typeof deps.cancelRequest!=='function')return;
           stopAttempted=true;
           try{await deps.cancelRequest(ticket);}
           catch(error){stopError=error.message;audit.stopError=stopError;publish();}
@@ -1297,7 +1335,7 @@ function install(vscode,context,deps){
       const cached=context.workspaceState.get(pendingKey);
       const providerPause=cached?.state==='PAUSED'&&cached.stop?.status==='provider_wait'&&classifying(cached);
       const resumeFromLink=requestedResume&&(workspaceAccessPause(cached)||providerPause||evidencePause(cached)||
-        browserApprovalPause(cached)||restartableReview(cached));
+        browserApprovalPause(cached)||branchApprovalPause(cached)||restartableReview(cached));
       if(!stackChat&&cached?.workspace===deps.workspace()&&(resumeFromLink||evidenceReply(cached))&&hasFlowLink(cached))
         stackChat=cached.stackChat;
       const identifiedChat=!!stackChat;
@@ -1305,7 +1343,7 @@ function install(vscode,context,deps){
       if(!stackChat&&!request.results)stackChat=crypto.randomBytes(32).toString('hex');
       const rememberMemory=id=>memory.remember(id,options,stackChat);
       const shownSections=new Set(), priorSections=new Set(memory.reportSectionReceipts(stackChat));
-      const shownBrowserObservations=new Set();
+      const shownBrowserObservations=new Set(),shownBranchObservations=new Set();
       const assistantHistory=priorSections.size?messages.filter(message=>message.role===vscode.LanguageModelChatMessageRole.Assistant)
         .map(message=>message.content.filter(part=>part instanceof vscode.LanguageModelTextPart).map(part=>part.value).join('')).join('\n\n'):'';
       function showReportSection(section){
@@ -1367,7 +1405,18 @@ function install(vscode,context,deps){
         progress.report(new vscode.LanguageModelTextPart(worktreeReceiptText(flow.action_receipt)));
         return true;
       }
-      function showBrowserObservation(flow){
+      function showProcessObservations(flow){
+        const branch=flow.branch_observation;
+        if(branch&&/^[a-f0-9]{64}$/.test(branch.receipt_id)&&!shownBranchObservations.has(branch.receipt_id)){
+          assertCurrent(a,activeCancel.token);
+          assertArmed();
+          const plain=text=>String(text||'').slice(0,3200).replace(/[\x00-\x1f\x7f\p{Cf}]/gu,' ')
+            .replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'})[c]).replace(/[\\`*_{}\[\]()#+!|~-]/g,'\\$&');
+          const text=['**Branch check at the approved source snapshot · '+plain(branch.status)+'**',plain(branch.summary),plain(branch.method),
+            'Receipt `'+branch.receipt_id+'`'].filter(Boolean).join('\n\n');
+          progress.report(new vscode.LanguageModelTextPart(text+'\n\n'));
+          shownBranchObservations.add(branch.receipt_id);
+        }
         const observation=flow.browser_observation;
         if(!/^(?:[a-f0-9]{32}|[a-f0-9]{64})$/.test(observation?.receipt_id||'')||
             shownBrowserObservations.has(observation.receipt_id))return;
@@ -1380,7 +1429,7 @@ function install(vscode,context,deps){
         if(!settledBrowser(flow))return false;
         assertCurrent(a,activeCancel.token);
         assertArmed();
-        showBrowserObservation(flow);
+        showProcessObservations(flow);
         const result=flow.data?.result;
         lastRoute=flow.browser_result.model||flow.data?.route?.model||result?.model||'';
         recordUsage(result);
@@ -1831,12 +1880,12 @@ function install(vscode,context,deps){
         if(!flow)flow=await advance(null,'start_existing',{prompt,conversation_id:conversationId,
           ...(actionScope?.flow_id?{action_flow_id:actionScope.flow_id}:{})});
         if(showRequestNotice(flow)||showWorktreeOutcome(flow)||showBrowserOutcome(flow))return;
-        showBrowserObservation(flow);
+        showProcessObservations(flow);
         showReportSections(flow);
         if(flow.state==='PAUSED'){
           flow=await advance(flow,'resume');
           if(showRequestNotice(flow))return;
-          showBrowserObservation(flow);
+          showProcessObservations(flow);
           showHostProgress(flow,progress);
         }
         while(!['DONE','AWAITING_ACTION'].includes(flow.state)){
@@ -1860,7 +1909,13 @@ function install(vscode,context,deps){
           }
           if(['QUARANTINED','CANCELLING','EXECUTING_ACTION'].includes(flow.state))throw new Error('Sutra workflow '+flow.state+'. Saved request retained. Inspect Sutra Monitor, then choose Resume or Discard.');
           let event='step',extra={};
-          if(browserApprovalPause(flow)){
+          if(branchApprovalPause(flow)){
+            const approval=await approveBranch(flow,a,activeCancel.token);
+            event=approval?'branch_grant':'branch_decline';
+            extra=approval||{plan_digest:flow.branch_proposal.plan_digest};
+            progress.report(new vscode.LanguageModelTextPart(approval?'Running the approved branch check.\n\n':
+              'Continuing with source evidence. The branch check was skipped.\n\n'));
+          }else if(browserApprovalPause(flow)){
             const approval=await approveBrowser(flow,a,activeCancel.token);
             if(!approval){
               audit.stage='permission_declined';
@@ -1886,7 +1941,7 @@ function install(vscode,context,deps){
           }
           flow=await advance(flow,event,extra);
           if(showRequestNotice(flow))return;
-          showBrowserObservation(flow);
+          showProcessObservations(flow);
           const bound=flow.binding||flow.bound_task;
           if(bound)audit.session=bound.session;
           audit.orchestration={flowId:flow.flow_id,state:flow.state,children:flow.children};publish();
@@ -2038,16 +2093,8 @@ function install(vscode,context,deps){
   ].filter(Boolean);
   publish();
   return {status,publish,modelCatalogChanged,withWorkspaceAccess,requestWorkspaceAccess:()=>chooseWorkspaceAccess(),
-    browserEvidence(message,expectedAccess){
-      const approval=browserApprovals.get(message?.browser_approval);
-      if(!approval||message.op!=='orchestrate'||message.event!=='browser_grant'||approval.access!==expectedAccess||
-          !isDeepStrictEqual(approval.proof,{version:1,plan_digest:message.plan_digest,flow_id:message.flow_id,
-            cursor:message.cursor,binding:message.binding}))
-        throw new Error('Browser execution requires the current Sutra chat confirmation.');
-      assertCurrent(approval.access,approval.token);
-      browserApprovals.delete(message.browser_approval);
-      return approval.proof;
-    },
+    browserEvidence:(message,expectedAccess)=>checkEvidence('browser',message,expectedAccess),
+    branchEvidence:(message,expectedAccess)=>checkEvidence('branch',message,expectedAccess),
     permissionEvidence(expected){
       const access=refreshAccess();
       if(expected&&(!access||expected.generation!==access.generation||expected.scope!==access.scope||

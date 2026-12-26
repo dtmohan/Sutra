@@ -27,11 +27,11 @@ EDGES = {
  'BINDING': {'NEED_PERMISSION','WORKSPACE','PAUSED','CANCELLED'},
  'NEED_PERMISSION': {'BINDING','CANCELLED','PAUSED'},
  'WORKSPACE': {'MAPPING','BRANCHING','SYNTHESIS','CODING','NEED_TOOL_APPROVAL','DONE','PAUSED','CANCELLED'},
- 'NEED_TOOL_APPROVAL': {'WORKSPACE','EXECUTING_ACTION','DONE','PAUSED','CANCELLED'},
+ 'NEED_TOOL_APPROVAL': {'WORKSPACE','SYNTHESIS','EXECUTING_ACTION','DONE','PAUSED','CANCELLED'},
  'MAPPING': {'WORKSPACE','PAUSED','CANCELLED'},
  'BRANCHING': {'CHILDREN','SYNTHESIS','PAUSED','CANCELLED'},
  'CHILDREN': {'CHILDREN','SYNTHESIS','PAUSED','CANCELLED'},
- 'SYNTHESIS': {'DONE','PAUSED','CANCELLED'},
+ 'SYNTHESIS': {'NEED_TOOL_APPROVAL','DONE','PAUSED','CANCELLED'},
  'CODING': {'DONE','AWAITING_ACTION','PAUSED','CANCELLED'},
  'AWAITING_ACTION': {'EXECUTING_ACTION','CANCELLED'},
  'EXECUTING_ACTION': {'SYNTHESIS','DONE','CANCELLING'},
@@ -46,6 +46,8 @@ def initialize(s):
       CREATE TABLE IF NOT EXISTS orchestration_events(node_id TEXT,seq INTEGER,record_json TEXT,digest TEXT,PRIMARY KEY(node_id,seq));
       CREATE TABLE IF NOT EXISTS orchestration_charges(id TEXT PRIMARY KEY,node_id TEXT,kind TEXT,resource_id TEXT UNIQUE,cost_json TEXT);
       CREATE TABLE IF NOT EXISTS orchestration_settlements(charge_id TEXT PRIMARY KEY,record_json TEXT,digest TEXT);
+      CREATE INDEX IF NOT EXISTS review_action_charges_by_kind_node
+        ON orchestration_charges(kind,node_id) WHERE kind IN ('browser','branch_check');
       CREATE INDEX IF NOT EXISTS browser_charges_by_node
         ON orchestration_charges(node_id) WHERE kind='browser';
       CREATE INDEX IF NOT EXISTS review_policy_upgrades_by_session
@@ -163,6 +165,10 @@ def spent(s,nid):
             used.update(old['used'])
             if s.db.execute("SELECT 1 FROM sqlite_master WHERE name='host_actions'").fetchone():
                 used['actions']=s.db.execute("SELECT COUNT(*) FROM host_actions WHERE session=? AND json_extract(record_json,'$.contract_hash')=?",(n['session'],n['binding']['contract_hash'])).fetchone()[0]
+            used['actions'] += s.db.execute(
+                "SELECT COUNT(*) FROM orchestration_charges c JOIN orchestration_nodes n ON n.id=c.node_id "
+                "WHERE c.kind='branch_check' AND n.session=? AND json_extract(n.record_json,'$.binding.contract_hash')=?",
+                (n['session'], n['binding']['contract_hash'])).fetchone()[0]
             used['seconds']+=summary(s,nid)['action_seconds']
             return used
     return summary(s,nid)['used']
@@ -276,14 +282,21 @@ def packet(n):
 def scope_check(n,kind,paths,role=None):
     from repository_tools import scoped
     if n['kind']=='branch' and kind=='model' and role not in n['roles']:raise InvalidUpdate('Child role is not permitted')
+    if kind == 'branch_check':
+        if (n['kind'] != 'execution' or len(paths) != 2 or len(set(paths)) != 2
+                or any(not scoped(p, n['permissions']['read_paths']) for p in paths)
+                or n['permissions']['network_allowed'] or n['permissions']['dependencies_allowed']):
+            raise InvalidUpdate('Branch check exceeds its scoped offline review execution')
+        return
     if kind == 'browser':
         if (n['kind'] != 'execution' or len(paths) != 1 or paths != n['permissions']['read_paths']
                 or n['permissions']['network_allowed'] or n['permissions']['dependencies_allowed']):
             raise InvalidUpdate('Browser execution exceeds its exact offline entry grant')
         return
     if kind=='worktree_patch':
-        if (n['kind']!='execution' or len(paths)<2 or
-                sorted(paths)!=n['permissions'].get('project_write_paths') or
+        from project_worktree import within_write_grant
+        if (n['kind']!='execution' or
+                not within_write_grant(paths, n['permissions'].get('project_write_paths', ())) or
                 n['permissions']['read_paths']!=['.'] or
                 n['permissions']['network_allowed'] or n['permissions']['dependencies_allowed']):
             raise InvalidUpdate('Worktree patch exceeds the isolated project grant')

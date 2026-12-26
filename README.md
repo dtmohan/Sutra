@@ -32,6 +32,12 @@ models and keeps approved scope, checkpoints and usage with the saved task.
 | “Launch `index.html` and critique the code based on observed behavior.” | On macOS with Google Chrome installed, choose **Run browser checks**. Sutra shows the offline browser observations before the critique. This workflow supports one standalone UTF-8 HTML file up to 256 KiB. |
 | “Update `app.py` and `config.py` to use the same timeout default and run `python3 -m unittest discover -s tests`.” | On macOS, start from a clean Git checkout with tracked tests under `tests/`. With **Workspace agent** access, review and approve the proposed diff before Sutra stages it and runs tests in an isolated worktree. |
 
+For a supported branch question, Auto can ask to run a small, read-only check
+after inspecting the source. The dialog identifies the files and inputs.
+Accept to see what ran and which values came back, or skip it to finish with
+source evidence. The macOS runner supports a restricted two-input Python
+profile and the matched Nadi chart-cache fixture, which uses test doubles.
+
 **Read only** grants scoped inspection. **Workspace agent** also allows Sutra to
 propose supported edits and tests for separate confirmation. Browser execution
 has its own approval. Sutra remembers the workspace grant across reloads. Use

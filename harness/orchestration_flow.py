@@ -269,6 +269,9 @@ def recover_action_lookup(s, workspace, request):
     if operation == 'project_patch':
         from lifecycle import reconcile_project_action
         reconcile_project_action(s, fid)
+    elif data.get('branch_dispatch'):
+        from branch_review import recover
+        recover(s, fid)
     elif operation == 'browser_review':
         from browser_review import recover
         recover(s,fid)
@@ -410,7 +413,9 @@ def response(s,fid,*,_runner_poll=False,**extra):
     if m.state(s,fid)=='NEED_PERMISSION':
         extra.setdefault('bound_task',data.get('permission_binding'))
     if m.state(s,fid)=='NEED_TOOL_APPROVAL':
-        if data.get('browser_proposal'):
+        if data.get('branch_proposal'):
+            extra.setdefault('branch_proposal', data['branch_proposal'])
+        elif data.get('browser_proposal'):
             extra.setdefault('browser_proposal',data['browser_proposal'])
             if data.get('working_question'):
                 extra.setdefault('browser_question',data['working_question'])
@@ -419,6 +424,10 @@ def response(s,fid,*,_runner_poll=False,**extra):
             p=data.get('capability_proposal')
             extra.setdefault('capability_proposal',p)
             extra['capability_settled']=bool(p and capabilities.completed(s,p['id']))
+    if data.get('branch_receipt'):
+        from branch_review import checked_receipt
+        receipt = checked_receipt(s, fid, data)
+        extra.setdefault('branch_observation', dict(receipt['evidence'], receipt_id=receipt['id']))
     if receipt := browser_receipt_for(s,fid,data):
         extra.setdefault('browser_observation',dict(receipt['evidence'],receipt_id=receipt['id'],
                                                     reused=bool(data.get('browser_reused'))))
@@ -595,14 +604,17 @@ def prepare_initial_catalog(s, fid, sid, workspace, root, data):
         repo.execute(s, sid, workspace, root, 'catalog', resource_check=False)
     move(s, fid, 'BINDING', 'INITIAL_CATALOG_SETTLED', initial_catalog_pending=False)
 
-def plan(s,meta,workspace,prompt,conversation_id,parent_id=None):
+def plan(s,meta,workspace,prompt,conversation_id,parent_id=None,*,tier=None):
     """Measured partition proposal; every allocation still needs kernel ALLOW.
 
-    Reserve worst-case repair capacity for each child and parent synthesis.
+    Leave a parent share when proposing the initial child grants. Auto
+    architecture reviews also budget one writer and one check per section.
     File count is a workload signal, not a claim of semantic complexity.
     """
     import auto_review as auto
     import static_analysis as analysis
+    from review_report import brief, intent_packet
+    from section_synthesis import REPORT_CALL_FLOOR
     parent=m.checked(s,parent_id) if parent_id else m.task(s,meta['active']);s.db.commit()
     if m.state(s,parent['id'])=='WAITING_CHILDREN':
         fork=[e for e in m.events(s,parent['id']) if e['kind']=='FORK'][-1]
@@ -618,17 +630,30 @@ def plan(s,meta,workspace,prompt,conversation_id,parent_id=None):
     # One fresh map plus up to three calls per participant. Actual use is charged.
     minimum={'calls':3,'tokens':3*16384,'seconds':470,'operations':1}
     affordable=min(int(left[k]//v) for k,v in minimum.items())-1
+    presentation = brief(intent_packet(s.pinned(parent['session']), prompt))
+    structured_auto = tier == 'auto' and presentation['structured']
+    if structured_auto:
+        child_calls = max(0, left['calls'] - REPORT_CALL_FLOOR)
+        affordable = min(affordable, int(child_calls // minimum['calls']))
     names=auto.ranked([p for p in versions if Path(p).suffix in auto.CODE],prompt)
     configs=[p for p in versions if Path(p).name=='tsconfig.json']
     count=min(len(names),max(0,affordable))
     signals={'source_files':len(names),'static_calls':calls,'unresolved_calls':unresolved,'affordable_children':max(0,affordable),
              'policy':'source-partition-v1','semantic_complexity_verified':False}
+    if presentation['kind'] == 'implementation' and not presentation['diagram_requested']:
+        # Source partitions cover the catalog. A question about one behavior can
+        # instead spend the same grant following its call path through discovery.
+        return parent, [], dict(signals, policy='focused-source-discovery')
+    if structured_auto:
+        signals.update(policy='source-partition-v2', parent_report_call_floor=REPORT_CALL_FLOOR)
     if count<2:return parent,[],signals
     groups=[configs+names[i::count] for i in range(count)]
     proposals=[]
     for i,files in enumerate(groups):
         # Preserve a parent share for synthesis and fresh source reads.
         limits={k:v/(count+1) for k,v in left.items()}
+        if structured_auto:
+            limits['calls'] = min(limits['calls'], child_calls // count)
         if any(v<=0 for v in limits.values()):return parent,[],signals
         permissions=copy.deepcopy(parent['permissions']);permissions.update(read_paths=files,write_paths=[],test_paths=[],network_allowed=False,dependencies_allowed=False)
         proposals.append({'objective':'Review source partition '+str(i+1)+' of '+str(count)+' for: '+prompt,
@@ -1419,12 +1444,14 @@ def _handle(s,meta,workspace,root,req,providers=None):
                     and (d.get('document_verification') or {}).get('verdict') == 'supported'):
                 from conversation import read
                 extra['conversation'] = read(s, d['conversation_id'])
-            if m.state(s,fid)=='NEED_TOOL_APPROVAL' and not d.get('browser_proposal'):
+            if m.state(s,fid)=='NEED_TOOL_APPROVAL' and not (d.get('browser_proposal') or d.get('branch_proposal')):
                 extra['capability_proposal']=d.get('capability_proposal')
             if m.state(s,fid)=='NEED_PERMISSION' and not recovery(s,fid):extra.update(permission=permission(s,meta['active'],d['permission']),bound_task=identity(s,meta['active']))
             return response(s,fid,**extra)
         if req.get('cursor')!=response(s,fid,_runner_poll=event=='continuation_probe')['cursor']:raise InvalidUpdate('Workflow event is stale or replayed')
     f,d=info(s,fid);phase=m.state(s,fid);prompt=f['prompt']
+    if event in ('branch_grant', 'branch_decline') and (phase != 'NEED_TOOL_APPROVAL' or not d.get('branch_proposal')):
+        raise InvalidUpdate('There is no branch check awaiting this decision')
     if event=='browser_grant' and (phase!='NEED_TOOL_APPROVAL' or not d.get('browser_proposal')):
         raise InvalidUpdate('There is no browser plan awaiting this approval')
     if event=='resume' and (salutation := standalone_greeting(req, prompt)):
@@ -1855,6 +1882,18 @@ def _handle(s,meta,workspace,root,req,providers=None):
     if d.get('binding')!=identity(s,meta.get('active')) or req.get('binding')!=d['binding']:raise InvalidUpdate('Workflow task, calibration or permissions changed')
     parent=m.checked(s,d['root_node']);sid=parent['session']
     if phase=='NEED_TOOL_APPROVAL':
+        if proposal := d.get('branch_proposal'):
+            if event == 'branch_decline' and req.get('plan_digest') == proposal['plan_digest']:
+                move(s, fid, 'SYNTHESIS', 'BRANCH_CHECK_DECLINED', branch_proposal=None)
+                return response(s, fid, progress='Continuing the review with source evidence.')
+            if event != 'branch_grant':
+                raise InvalidUpdate('The branch check requires an explicit decision on the current plan')
+            from branch_review import execute
+            with m.scope(parent['id']):
+                changed = execute(s, sid, fid, workspace, root, req, proposal)
+            if changed:
+                move(s, fid, 'NEED_TOOL_APPROVAL', 'BRANCH_CHECK_PLAN_CHANGED', branch_proposal=changed)
+            return response(s, fid)
         if proposal := d.get('browser_proposal'):
             if event!='browser_grant':
                 raise InvalidUpdate('The browser check requires explicit approval')
@@ -1967,8 +2006,10 @@ def _handle(s,meta,workspace,root,req,providers=None):
             move(s,fid,'PAUSED','MAPPING_STOPPED',reason=status,mapping_stop=stop,workflow_stop=stop)
         return response(s,fid,progress='Fresh source mapping: '+str(status),mapping=out)
     if phase=='BRANCHING':
-        parent,children,signals=plan(s,meta,workspace,prompt,d['conversation_id'],parent['id'])
+        parent,children,signals=plan(s,meta,workspace,prompt,d['conversation_id'],parent['id'],tier=tier)
         move(s,fid,'CHILDREN' if children else 'SYNTHESIS','BRANCH_PLAN',children=[c['id'] for c in children],signals=signals)
+        if signals.get('policy') == 'focused-source-discovery':
+            return response(s, fid, progress='Tracing the requested behavior through the source.')
         return response(s,fid,progress=('Reviewing '+str(len(children))+' source partitions' if children else 'Preparing a bounded overview directly; no child review was allocated'))
     if phase=='CHILDREN':
         from subagent_runtime import run
@@ -1980,7 +2021,7 @@ def _handle(s,meta,workspace,root,req,providers=None):
             if m.state(s,child) in m.TERMINAL:
                 return child_rejection(s, fid, child)
             retry = m.node(s, child).get('retry_route') or {}
-            mode = effective(d,models,tier)
+            mode = effective(d,models,tier,phase,child)
             if mode == 'auto' and retry.get('models') == models:
                 mode = retry['tier']
             try:
@@ -2017,7 +2058,7 @@ def _handle(s,meta,workspace,root,req,providers=None):
             ids=joined[-1]['data']['invocations'] if joined else []
             if len(ids)!=len(d['children']) or any(m.events(s,i)[-1]['data'].get('invocation_id')!=iid for i,iid in zip(d['children'],ids)):raise InvalidUpdate('Recovered join does not match children')
         else:ids=m.join(s,parent['id'])
-        move(s,fid,'SYNTHESIS','CHILDREN_JOINED',child_results=ids)
+        move(s,fid,'SYNTHESIS','CHILDREN_JOINED',child_results=ids,resource_fallback=None)
         return response(s,fid)
     if phase in ('SYNTHESIS','CODING'):
         from invocation_timing import BridgeStepRequired
@@ -2026,7 +2067,13 @@ def _handle(s,meta,workspace,root,req,providers=None):
         from review_followup import FollowupSourceChanged
         if phase == 'SYNTHESIS' and provenance_changed(s, workspace, fid, d):
             return response(s, fid)
-        request={'prompt':prompt,'models':models,'tier':effective(d,models,tier),'conversation_id':d['conversation_id'],**d['binding'],'child_results':d.get('child_results',[]),'orchestration_parent':d.get('result_parent',parent['id']), '_parent_step': phase == 'SYNTHESIS'}
+        request={'prompt':prompt,'models':models,'tier':effective(d,models,tier,phase,parent['id']),'conversation_id':d['conversation_id'],**d['binding'],'child_results':d.get('child_results',[]),'orchestration_parent':d.get('result_parent',parent['id']), '_parent_step': phase == 'SYNTHESIS'}
+        if phase == 'SYNTHESIS':
+            from branch_review import wants
+            request['_offer_branch_check'] = (not d.get('branch_offer_considered') and
+                                              d.get('permission', {}).get('operation') == 'read' and wants(prompt))
+            if d.get('branch_receipt'):
+                request['_branch_receipt_flow'] = fid
         if phase=='SYNTHESIS' and (d.get('browser_receipt') or d.get('browser_reused')):
             from browser_review import critique
             try:
@@ -2147,9 +2194,34 @@ def _handle(s,meta,workspace,root,req,providers=None):
                 return response(s, fid, progress='Recalling saved context for the next review step.',
                                 claim_review_usage=workflow_usage(s, fid))
             if out.get('evidence_discovery_pending'):
+                checkpoint = out['evidence_discovery_pending']
+                if request.get('_offer_branch_check') and checkpoint.get('complete'):
+                    from branch_review import plan as plan_branch_check
+                    move(s, fid, 'SYNTHESIS', 'PARENT_EVIDENCE_CHECKPOINT', parent_evidence=checkpoint)
+                    with m.scope(parent['id']):
+                        proposal = plan_branch_check(s, sid, fid, workspace, prompt, meta)
+                    move(s, fid, 'NEED_TOOL_APPROVAL' if proposal else 'SYNTHESIS',
+                         'BRANCH_CHECK_PROPOSED' if proposal else 'BRANCH_CHECK_UNAVAILABLE',
+                         branch_proposal=proposal, branch_offer_considered=True, parent_evidence=checkpoint)
+                    save(root, meta)
+                    return response(s, fid, claim_review_usage=workflow_usage(s, fid))
+                bridge_status = out.get('discovery_bridge_status')
+                notice = {'discovery': checkpoint['key'], 'status': bridge_status} if bridge_status else None
+                notify = notice and notice != d.get('discovery_exchange_notice')
                 move(s, fid, 'SYNTHESIS', 'PARENT_EVIDENCE_CHECKPOINT',
-                     parent_evidence=out['evidence_discovery_pending'])
+                     parent_evidence=checkpoint, **({'discovery_exchange_notice': notice} if notify else {}))
                 save(root, meta)
+                if notify:
+                    progress = {
+                        'inspected': 'A repository tool returned data for the reader’s follow-up question.',
+                        'existing_evidence': 'The reader chose to answer from the evidence already collected.',
+                        'unresolved': 'The reader left an open question for the writer.',
+                        'rejected': 'The proposed follow-up could not be used. The writer can use the evidence already collected.',
+                        'already_supplied': 'The reader requested evidence it had already received. Sutra skipped the duplicate operation and passed the outcome to the writer.',
+                        'already_acquired': 'Sutra already holds a result for this operation. It skipped the duplicate and passed the outcome to the writer.',
+                    }[out.get('discovery_bridge_reason') or bridge_status]
+                    return response(s, fid, progress=progress, discovery_bridge_status=bridge_status,
+                                    claim_review_usage=workflow_usage(s, fid))
                 return response(s, fid, progress='Gathering source evidence for the review.',
                                 claim_review_usage=workflow_usage(s, fid))
             if out.get('parent_generation_pending'):

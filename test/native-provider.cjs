@@ -206,12 +206,15 @@ function setup(saved={}){
    const out=await backend(m,t);
    if(m.event!=='step'||out.state!=='DONE')return out;
    return {...out,data:{...out.data,report_markdown:'Unverified draft text',
+    report_completion_markdown:'PRIVATE-DETAIL '+suggestion,
     suggested_verification:{authority:'host_source_check',markdown:suggestion},
-    result:{...out.data.result,admission:{admitted:false,errors:['No model section passed']},accepted_output:null}}};
+    result:{...out.data.result,admission:{admitted:false,errors:['Published 0 of 3 source-reviewed sections. Withheld 4 paragraphs.']},accepted_output:null}}};
   };
   const response=await host.send('auto',[{role:1,content:[new Text('Review the project architecture')]}]);
   const rendered=response.map(part=>part.value||'').join('');
-  assert(rendered.includes('No model section passed'));assert(rendered.includes(suggestion));
+  assert(rendered.includes('Withheld 4 paragraphs'));
+  assert.equal(rendered.split(suggestion).length,2);
+  assert(!rendered.includes('PRIVATE-DETAIL'));
   assert(!rendered.includes('Unverified draft text'));
   checks.push('a source-derived check stays visible in chat when all model sections are withheld');
  }
@@ -327,6 +330,48 @@ function setup(saved={}){
   assert(!cap.calls.some(c=>c.op==='native_execute'));
  }
  checks.push('native chat renders governed tool receipts and resumes settled tool work without a second approval or execution');
+ for(const allow of [false,true]){
+  const host=setup(),user=[{role:1,content:[new Text('Review computeChart and trace the cache hit. ')]}];
+  await host.arm();
+  const proposal={caller:'computeChart',callee:'kpBase',paths:['server/routes.ts','server/ephemeris.ts'],
+   method:'Run scoped TypeScript using a synthetic cache and deterministic dependency substitutes.',
+   scenarios:['hit','miss'],network_allowed:false,writes_allowed:false,timeout_ms:10000,plan_digest:'e'.repeat(64)};
+  const observation={status:'observed',receipt_id:'c'.repeat(64),summary:'Measured one refresh.',
+   method:'Synthetic cache with [untrusted link](command:evil)'};
+  const request=host.deps.request;let current,dialogs=0,actions=0;
+  host.v.window.showWarningMessage=async(title,options,accept,skip)=>{
+   assert.equal(title,'Run this branch check?');assert.equal(options.modal,true);assert.equal(skip,'Use source only');
+   assert(options.detail.includes(proposal.method));assert(options.detail.includes(proposal.plan_digest));dialogs++;
+   return allow?accept:skip;
+  };
+  host.deps.request=async(m,t,activity,transport)=>{
+   if(m.op==='orchestrate'&&current&&['branch_grant','branch_decline'].includes(m.event)){
+    assert.equal(m.event,allow?'branch_grant':'branch_decline');assert.equal(m.plan_digest,proposal.plan_digest);
+    assert.equal(m.models,undefined);assert.equal(current.state,'NEED_TOOL_APPROVAL');
+    if(allow){
+     assert.throws(()=>host.controller.branchEvidence({...m,branch_approval:{}},transport.authority),/current Sutra chat confirmation/);
+     assert.throws(()=>host.controller.branchEvidence({...m,cursor:'stale'},transport.authority),/current Sutra chat confirmation/);
+     assert.deepEqual(host.controller.branchEvidence(m,transport.authority),{version:1,plan_digest:m.plan_digest,
+      binding:current.binding,cursor:current.cursor,flow_id:current.flow_id});
+     assert.throws(()=>host.controller.branchEvidence(m,transport.authority),/current Sutra chat confirmation/);actions++;
+    }else assert.equal(m.branch_approval,undefined);
+    current={...current,state:'SYNTHESIS',cursor:'resume',branch_proposal:undefined,branch_observation:allow?observation:undefined};
+    return current;
+   }
+   if(current&&m.event==='step'&&current.state==='SYNTHESIS')return {...current,state:'DONE',request_notice:'Source review completed.'};
+   const out=await request(m,t);
+   if(out.state==='CODING'){
+    current={...out,state:'NEED_TOOL_APPROVAL',branch_proposal:proposal};return current;
+   }
+   return out;
+  };
+  const answer=(await host.send('auto',user,{tools:[]})).map(part=>part.value).join('');
+  assert.equal(dialogs,1,answer);assert.equal(actions,Number(allow));assert.match(answer,/Source review completed/);
+  if(allow){assert.match(answer,/Measured one refresh/);assert(answer.includes(observation.receipt_id));assert(!answer.includes('](command:evil)'));}
+  else{assert.match(answer,/branch check was skipped/);assert(!answer.includes(observation.receipt_id));}
+  host.controller.dispose();
+ }
+ checks.push('branch consent continues the same source review, binds approval to one exact plan, and shows the scoped process receipt only when it ran');
  {
   const saved={},prompt='can you launch the application and critique the code based on its observed behaviors?';
   const proposal={version:1,entry:'index.html',source_sha256:'a'.repeat(64),source_bytes:912,
@@ -983,7 +1028,8 @@ function setup(saved={}){
    if(saved&&m.op==='orchestrate'&&m.event==='step'){
     step++;
     const state=step===1?'CHILDREN':step<5?'SYNTHESIS':'PAUSED';
-    saved={...saved,state,cursor:String(step+3),progress:'Fixture host checkpoint '+step,
+    saved={...saved,state,cursor:String(step+3),progress:step===3?'The reader left an open question for the writer.':'Fixture host checkpoint '+step,
+     discovery_bridge_status:step===3?'unresolved':undefined,
      claim_review_usage:{calls:step<3?settled.slice(0,1):step<5?settled:[...settled,
       {invocation_id:'interrupted-claim',stage:'report_reviewer',model:'model-a',input_tokens:null,output_tokens:null,status:'interrupted'}]},
      ...(state==='PAUSED'?{stop:{status:'interrupted',resume_phase:'SYNTHESIS',error:'Bridge operation deadline reached'}}:{})};
@@ -995,7 +1041,7 @@ function setup(saved={}){
   };
   const reply=await stages.send(),body=reply.map(p=>p.value||'').join('');
   for(const label of ['Reading project files.','Reviewing the source in separate parts.',
-    'Combining the findings and checking source references.'])assert.equal(body.split(label).length-1,1,label);
+    'Combining the findings and checking source references.','The reader left an open question for the writer.'])assert.equal(body.split(label).length-1,1,label);
   assert.equal(stages.controller.status().routing.stage,'paused');
   assert.equal(stages.controller.status().routing.token_usage.calls.length,3);
   assert(body.includes('3 calls'));

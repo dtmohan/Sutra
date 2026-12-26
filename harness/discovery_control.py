@@ -63,6 +63,138 @@ def check(sid, packet, key, receipts, accepted):
         raise InvalidUpdate('Discovery host feedback changed or belongs to another checkpoint')
 
 
+def peer_questions(packet):
+    """Select bounded child leads from the same note window that reaches this reader."""
+    from review_context import _focus_terms
+    ask = _focus_terms(packet['request'])
+    groups = []
+    for child in packet.get('child_results', ())[packet.get('discovery_child_start', 0):]:
+        candidates = []
+        subjects = ask | _focus_terms(' '.join(child['files']))
+        for item in child['remaining_unverified']:
+            for line in item.splitlines():
+                question = line.strip()
+                if not question or len(question) > 240:
+                    continue
+                terms = _focus_terms(question)
+                anchored = bool(terms & subjects)
+                explicit = question.endswith(('?', '？'))
+                if anchored or (explicit and (len(terms) >= 2 or not question.isascii())):
+                    candidates.append((not anchored, question))
+        if candidates:
+            # Prefer questions about the ask or a file from the child's partition.
+            groups.append((child, sorted(candidates, key=lambda row: row[0])))
+    selected, seen = [], set()
+    for _ in range(2):
+        # Give each child a voice before taking a second lead from the first.
+        for child, candidates in groups:
+            for _, question in candidates:
+                identity = ' '.join(question.casefold().split())
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                selected.append({'branch_id': child['branch_id'], 'invocation_id': child['invocation_id'],
+                                 'question': question})
+                if len(selected) == 2:
+                    return selected
+                break
+    return selected
+
+
+def recovery_feedback(packet, receipts, *, include_peers=False):
+    """Bind one recovery offer to the inspected source and the original question."""
+    reads = [record for record in receipts
+             if record['operation']['kind'] == 'read' and record['result']['status'] == 'ok']
+    covered = {}
+    for record in reads:
+        for unit in record['result'].get('excerpts', ()):
+            if unit['text']:
+                # The declaration address is a line, so a mid-line fragment alone
+                # cannot establish that its start was read.
+                first = unit['line'] + int(bool(unit.get('column')))
+                end = unit['line'] + len(unit['text'].splitlines())
+                covered.setdefault(unit['path'], []).append((first, end))
+    unread = []
+    for address in packet['visible_call_targets']:
+        if not any(first <= address['line'] < end for first, end in covered.get(address['path'], ())):
+            unread.append({k: address[k] for k in ('name', 'path', 'line', 'caller_path', 'caller_line')})
+    last_read = None
+    if reads and receipts[-1] is reads[-1]:
+        record = reads[-1]
+        op = record['operation']
+        end_line = max((u['line'] + len(u['text'].splitlines()) - 1
+                        for u in record['result'].get('excerpts', ()) if u['text']), default=op['line'])
+        last_read = {'path': op['target'], 'line': op['line'], 'end_line': end_line, 'receipt': record['id']}
+    result = {'version': 1, 'question': packet['request'], 'last_read': last_read,
+              'unchanged_reads': packet['discovery_control']['progress']['no_progress_streak'], 'unread_calls': unread}
+    if include_peers:
+        peers = peer_questions(packet)
+        if peers:
+            result['peer_questions'] = peers
+    return result
+
+
+def reply_result(exchange, receipts, packet):
+    """Summarize the checked effect for the reader who requested it."""
+    receipt = exchange.get('receipt_id')
+    if not receipt:
+        return None
+    record = next((r for r in receipts if r['id'] == receipt), None)
+    kind = exchange.get('operator')
+    if (not record or kind not in ('read', 'search', 'list')
+            or record['operation']['kind'] != kind
+            or record['operation'].get('invocation_id') != exchange['invocation_id']):
+        raise InvalidUpdate('Reader result does not belong to the bridge operation')
+    outcome = record['result']
+    result = {'version': 1, 'receipt': receipt, 'operation': kind,
+              'status': outcome['status'], 'delivered': False}
+    if outcome['status'] != 'ok':
+        return result
+    allowed = set(packet['repository']['catalog'])
+    if kind == 'list':
+        rows = outcome['files']
+        visible = [path for path in rows if path in allowed][:20]
+        result['files'] = visible
+        result['truncated'] = outcome.get('next_line') is not None
+    elif kind == 'search':
+        rows = outcome['excerpts']
+        visible = [{'path': row['path'], 'line': row['line'], 'snippet': row['text'][:240]}
+                   for row in rows if row['path'] in allowed][:5]
+        result['matches'] = visible
+        result['truncated'] = bool(outcome.get('truncated'))
+    else:
+        rows = outcome['excerpts']
+        supplied = {row['id']: row for row in packet['evidence'] if row.get('receipt') == receipt}
+        visible = [row['id'] for row in rows if row['path'] in allowed and row['text']
+                   and row['id'] in supplied and all(supplied[row['id']].get(key) == row.get(key)
+                   for key in ('path', 'line', 'column', 'sha256', 'text'))]
+        result['source_ids_in_evidence'] = visible
+    result['delivered'] = bool(visible) or (not rows and kind in ('list', 'search'))
+    if len(rows) != len(visible):
+        result['omitted'] = len(rows) - len(visible)
+    return result
+
+
+def check_recovery_tool(packet, tool, receipts):
+    """A paid bridge reply can reuse the existing evidence without repeating the same IO."""
+    kind = tool['kind']
+    if kind not in ('read', 'list', 'search'):
+        return
+    for record in receipts:
+        op = record['operation']
+        if (record['result']['status'] != 'ok' or op['kind'] != kind
+                or op['target'] != tool['target'] or op['line'] != tool['line']
+                or op['query'] != tool['query'] or op.get('cursor') != tool.get('cursor')):
+            continue
+        if kind == 'read' and record['result'].get('next_cursor') is not None:
+            old = op.get('read_profile') or {}
+            new = packet['read_profile']
+            if any(old.get(k, 0) < new[k] for k in ('max_lines', 'max_bytes')):
+                continue
+        raise InvalidUpdate('The recovery operation repeats an existing source receipt. '
+                            'Choose unread evidence, report from existing evidence, or name the unresolved question.')
+
+
 def _envelope_record(sid, key, plan, capacity_anchor):
     basis = plan.get('stage_allowance_cost', plan.get('holdback'))
     if not basis:

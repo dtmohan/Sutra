@@ -21,6 +21,9 @@ def choose(prompt,models,mode,signals):
     quality_profile = 'review_intent' in signals
     if quality_profile and signals['review_intent'] != 'architecture':
         raise InvalidUpdate('Unknown routing review intent')
+    extraction = 'review_stage' in signals
+    if extraction and (not quality_profile or signals['review_stage'] != 'partition_evidence'):
+        raise InvalidUpdate('Unknown routing review stage')
     difficult=bool(re.search(r'\b(architecture|security|audit|concurrency|race|refactor|whole|entire)\b',prompt,re.I))
     broad=bool(re.search(r'\b(codebase|repository|dependencies|integration|compare|across)\b',prompt,re.I))
     # With no source evidence Auto always starts small. Workspace work may use
@@ -31,9 +34,11 @@ def choose(prompt,models,mode,signals):
     if mode == 'auto' and quality_profile and evidence:
         # The current request's bound report requirements select synthesis
         # capacity. This is not a semantic difficulty measurement or admission.
-        tier = 'high'
-        reason = 'structured architecture synthesis after fresh source'
+        tier = 'low' if extraction else 'high'
+        reason = ('source evidence extraction for assigned partition' if extraction
+                  else 'structured architecture synthesis after fresh source')
     if mode!='auto':tier=mode.removeprefix('resource-') if resource_mode else mode
     if resource_mode:reason='governed resource fallback'
-    return {'policy':'local-tier-routing-v3' if quality_profile else 'local-tier-routing-v2','tier':tier,'model':models[tier],'mode':mode,'models':dict(models),
+    policy = 'local-tier-routing-v4' if extraction else ('local-tier-routing-v3' if quality_profile else 'local-tier-routing-v2')
+    return {'policy':policy,'tier':tier,'model':models[tier],'mode':mode,'models':dict(models),
             'signals':dict(signals),'reason':reason,'semantic_complexity_verified':False,'automatic_escalation':mode=='auto'}

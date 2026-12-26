@@ -25,6 +25,8 @@ REASONING_VERSION = 1
 SOURCE_RECALL_VERSION = 1
 GOVERNOR_VERSION = 1
 TARGET_PLAN_VERSION = 4
+SYMBOL_PLAN = 9
+BRIDGE_PLANS = (7, 8, SYMBOL_PLAN)
 
 
 def _lineage(s, owner):
@@ -153,7 +155,7 @@ def _target_plan(s, sid, key):
     if row[4] != sha(canonical(list(row[:4]))):
         raise InvalidUpdate('Targeted discovery plan receipt changed')
     plan = json.loads(row[2])
-    if type(plan.get('version')) is not int or plan['version'] not in (1, 2, 3, 4, 5):
+    if type(plan.get('version')) is not int or plan['version'] not in (1, 2, 3, 4, 5, 6, *BRIDGE_PLANS):
         raise InvalidUpdate('Unsupported targeted discovery plan version')
     return plan
 
@@ -239,6 +241,10 @@ def _target_progress(s, sid, owner, plan):
                 ('read', read['path'], read['line'], None, None, read['profile'], 'host_tool')
                 or op['orchestration']['node_id'] not in lineage):
             raise InvalidUpdate('Targeted discovery receipt differs from its host plan')
+        if (plan['version'] == SYMBOL_PLAN and record['result']['status'] == 'ok'
+                and record['result']['versions'].get(read['path']) != read['source_sha256']):
+            raise PageFault('Source changed since symbol mapping: ' + read['path'],
+                            code='source_changed', key=read['path'])
         receipts.append(record)
     return receipts, skipped, None
 
@@ -264,11 +270,24 @@ def _completed_target_reads(s, sid, owner, key, reason):
 def _advance_targets(s, sid, p, key, owner, data, root, real, accepted, model_receipts, *, questions=False):
     plan = _target_plan(s, sid, key)
     if plan is None:
-        from review_source_targets import select
+        from discovery_control import peer_questions
+        from review_report import brief
+        from review_source_targets import select, symbol_seed
         version = 5 if questions else TARGET_PLAN_VERSION
+        controlled = GOVERNOR_VERSION == 1 and SELECTION_VERSION == 3
+        if questions and p.get('review_intent_version') == 2 and brief(p)['kind'] == 'implementation':
+            version = 7 if controlled else 6
+        elif questions and controlled and p.get('child_results') and peer_questions(p):
+            version = 8
         planning = dict(p, discovery_question_version=1) if questions else p
-        plan = {'version': version, 'session': sid, 'key': key, 'owner': owner['id'],
-                'reads': select(data, review_catalog(s, sid, planning), p['request'], version=version)}
+        catalog = review_catalog(s, sid, planning)
+        first = symbol_seed(data, catalog, p['request']) if version == 7 else None
+        # The peer dialogue uses the ordinary broad seed recipe.
+        seed_version = 5 if version == 8 else version
+        plan = {'version': SYMBOL_PLAN if first else version, 'session': sid, 'key': key, 'owner': owner['id'],
+                'reads': [first] if first else select(data, catalog, p['request'], version=seed_version)}
+        if version == 8:
+            plan['joined_invocations'] = [child['invocation_id'] for child in p['child_results']]
         with s.db:
             s._audit('PARENT_DISCOVERY_TARGETS', plan)
     receipts, skipped, index = _target_progress(s, sid, owner, plan)
@@ -918,6 +937,166 @@ def _read_paths(s, sid, p, receipts):
                    if entry['text'].strip()})
 
 
+def _delivered_duplicate(record, packets):
+    """Check the exact earlier receipt, including the starting unit of a read."""
+    op, result = record['operation'], record['result']
+    rid = record['id']
+    if op['kind'] == 'list':
+        return any(last.get('receipt') == rid and last.get('files') == result['files']
+                   for p in packets for last in [p['repository'].get('last_tool') or {}]), []
+    rows = result['excerpts']
+    if not rows and op['kind'] == 'search':
+        return any(last.get('receipt') == rid and last.get('status') == 'ok'
+                   and last.get('matches_or_excerpts') == 0
+                   for p in packets for last in [p['repository'].get('last_tool') or {}]), []
+    units = {row['id']: row for row in rows}
+    supplied = {page['id'] for p in packets for page in p['evidence']
+                if page.get('receipt') == rid and page['id'] in units and page.get('text')
+                and all(page.get(k) == units[page['id']].get(k) for k in ('path', 'line', 'column', 'sha256', 'text'))}
+    if op['kind'] == 'read' and (not rows or rows[0]['id'] not in supplied):
+        return False, []
+    return bool(supplied), [row['id'] for row in rows if row['id'] in supplied][:5]
+
+
+def _rejected_acquisition(s, env, packet, receipt, accepted, receipts):
+    from discovery_control import check_recovery_tool
+    from model_packet import bind_output
+    proposal = receipt.get('proposal')
+    interface = env.get('model_interface')
+    if (not isinstance(proposal, dict) or not interface or receipt.get('failure_kind')
+            or 'transport_failure' in receipt):
+        return {}
+    raw = {key: proposal.get(key) for key in ('tool', 'summary', 'remaining')}
+    if sha(canonical(raw)) != receipt.get('model_response_hash'):
+        return {}
+    try:
+        bound, fields = bind_output('architect', packet, env['schema'], raw, interface['version'])
+    except (InvalidUpdate, ValueError, TypeError, KeyError):
+        return {}
+    if bound != proposal or fields != receipt.get('host_fields'):
+        return {}
+    tool = raw['tool']
+    kind = tool['kind']
+    if (kind not in ('read', 'search', 'list')
+            or tool['target'] and tool['target'] not in packet['repository']['catalog']):
+        return {}
+    delivered_packets = [p for _, p, _ in accepted if p['discovery_key'] == packet['discovery_key']] + [packet]
+    feedback = {}
+    for record in reversed(receipts):
+        op = record['operation']
+        if op['session'] != env['session'] or op['contract_hash'] != env['contract_hash']:
+            continue
+        # Replay precisely the guard that raised the recorded admission error.
+        # No tool is dispatched, and other kinds of rejection stay opaque.
+        try:
+            check_recovery_tool(packet, tool, [record])
+        except InvalidUpdate as exc:
+            if receipt['admission']['errors'] != [str(exc)]:
+                continue
+        else:
+            continue
+        delivered, pages = _delivered_duplicate(record, delivered_packets)
+        if not feedback or delivered:
+            feedback = {'code': 'already_supplied' if delivered else 'already_acquired',
+                        'operation': kind, 'prior_receipt': record['id']}
+            if kind in ('read', 'search') and op['target']:
+                feedback['path'] = op['target']
+            if kind == 'read':
+                feedback['line'] = op['line']
+            if pages:
+                feedback['supplied_page_ids'] = pages
+        if delivered:
+            break
+    if not feedback:
+        return {}
+    run = s.run(env['run_id'])
+    if (run['session'] != env['session'] or not any(event['kind'] == 'DISPATCH'
+            and event['data'].get('invocation_id') == env['id'] and event['data'].get('role') == 'architect'
+            for event in run['events'])):
+        raise InvalidUpdate('Rejected discovery operation has no matching protocol dispatch')
+    result = {'rejection': feedback}
+    questions = [q.strip() for q in raw['remaining'] if isinstance(q, str)
+                 and 0 < len(q.strip()) <= 160 and q.strip().isprintable()][:2]
+    if questions:
+        result['rejected_questions_unverified'] = questions
+    return result
+
+
+def _bridge_exchange(s, sid, records, accepted, receipts):
+    replies = [(iid, packet, receipt) for iid, packet, receipt in records if 'discovery_bridge' in packet]
+    if not replies:
+        return None
+    if len(replies) != 1:
+        raise InvalidUpdate('Discovery bridge already received a reply')
+    iid, packet, receipt = replies[0]
+    exchange = {'invocation_id': iid, 'question': packet['discovery_bridge']['question'],
+                'operator': None, 'status': 'rejected'}
+    if 'peer_questions' in packet['discovery_bridge']:
+        exchange['peer_questions'] = copy.deepcopy(packet['discovery_bridge']['peer_questions'])
+    if receipt['status'] != 'accepted':
+        from chat_runtime import rejected_review_receipt
+        env, checked_packet, checked_receipt, _ = rejected_review_receipt(s, sid, iid, 'architect')
+        if checked_packet != packet or checked_receipt != receipt:
+            raise InvalidUpdate('Discovery bridge reply differs from its rejected receipt')
+        before = {row[0] for row in records[:records.index(replies[0])]}
+        exchange.update(_rejected_acquisition(s, env, packet, receipt,
+                                              [item for item in accepted if item[0] in before], receipts))
+        return exchange
+    proposal = next(proposal for decision, _, proposal in accepted if decision == iid)
+    kind = proposal['tool']['kind']
+    exchange.update(operator=kind, status='existing_evidence' if kind == 'report' else 'unresolved',
+                    summary_unverified=proposal['summary'][:400],
+                    remaining_unverified=[gap[:160] for gap in proposal['remaining'][:2]])
+    effect = next((record for record in receipts if record['operation'].get('invocation_id') == iid), None)
+    if effect:
+        result = effect['result']
+        exchange['receipt_id'] = effect['id']
+        if result['status'] == 'ok' and (result.get('excerpts') or result.get('files')):
+            exchange['status'] = 'inspected'
+            for following, next_packet, answer in accepted:
+                delivered = next_packet.get('discovery_reply_result') or {}
+                if (next_packet.get('discovery_previous') == iid
+                        and (next_packet['repository'].get('last_tool') or {}).get('receipt') == effect['id']
+                        and delivered.get('receipt') == effect['id'] and delivered.get('delivered') is True):
+                    exchange.update(after_tool_invocation_id=following,
+                                    after_tool_summary_unverified=answer['summary'][:400],
+                                    after_tool_remaining_unverified=[gap[:160] for gap in answer['remaining'][:2]])
+                    break
+    return exchange
+
+
+def _acquisition_step(plan, control, exchange):
+    if exchange and exchange['status'] != 'inspected':
+        return 'finish'
+    routing = control['kernel']
+    if routing['suggested_recovery'] != 'synthesize_partial':
+        return 'continue'
+    if routing['decision'] != 'BRIDGE' or not plan or plan['version'] not in BRIDGE_PLANS:
+        return 'finish'
+    if not exchange:
+        return 'offer'
+    # The existing governor needs consecutive novel results to clear yellow/red.
+    # Let the selector interpret a genuinely advancing tool result on an ordinary
+    # budgeted call. A second stagnant frontier cannot re-arm the exchange.
+    return 'continue' if control['progress']['recovery_streak'] > 0 else 'finish'
+
+
+def _reply_result(exchange, receipts, packet):
+    last = packet['repository'].get('last_tool') or {}
+    if (exchange and exchange.get('receipt_id') and last.get('receipt') == exchange['receipt_id']
+            and packet['discovery_previous'] == exchange['invocation_id']):
+        from discovery_control import reply_result
+        return reply_result(exchange, receipts, packet)
+    return None
+
+
+def _finish_bridge(s, sid, p, key, records, accepted, receipts):
+    reply = _bridge_exchange(s, sid, records, accepted, receipts)
+    packet = next(packet for iid, packet, _ in records if iid == reply['invocation_id'])
+    return _finish(s, sid, p, key, accepted, receipts, 'governor_bridge_' + reply['status'],
+                   control={'version': 1, 'reason': 'source_acquisition_bridge', 'kernel': packet['discovery_control']['kernel']})
+
+
 def _coverage(s, sid, p, accepted, receipts, reason):
     result = {'stop_reason': reason, 'model_steps': len(accepted),
               'tool_results': len(receipts), 'exhaustive_semantic_review': False}
@@ -927,6 +1106,13 @@ def _coverage(s, sid, p, accepted, receipts, reason):
         result['skipped_targets'] = [{key: item[key] for key in (
             'path', 'line', 'reason', 'required_bytes', 'page_limit_bytes')} for item in skipped]
         result['partial_source_sample'] = True
+    if p.get('discovery_question_version') == 1:
+        key = p['evidence_discovery']['key']
+        target_plan = _target_plan(s, sid, key)
+        if target_plan and target_plan['version'] in BRIDGE_PLANS:
+            exchange = _bridge_exchange(s, sid, history(s, sid, key), accepted, receipts)
+            if exchange:
+                result['bridge_exchange'] = exchange
     if reason and reason.startswith('governor_'):
         from discovery_control import observe
         result['governor'] = observe(sid, p, p['evidence_discovery']['key'], receipts, len(review_catalog(s, sid, p)))
@@ -950,11 +1136,49 @@ def _finish(s, sid, p, key, accepted, receipts, reason, *, control=None, skipped
     if not s.db.execute("SELECT 1 FROM page_audit WHERE event='PARENT_DISCOVERY_CHECKPOINT' AND payload_json=?",
                         (canonical(record),)).fetchone():
         with s.db: s._audit('PARENT_DISCOVERY_CHECKPOINT', record)
-    return {'complete': True, 'checkpoint': checkpoint, 'followups': load(s, sid, p),
-            'token_usage': None}
+    out = {'complete': True, 'checkpoint': checkpoint, 'followups': load(s, sid, p), 'token_usage': None}
+    if exchange := p['discovery_coverage'].get('bridge_exchange'):
+        out['bridge_status'] = exchange['status']
+    return out
 
 
-def checkpoint_receipts(s, sid, p):
+def _question_read(packet, proposal, read_pages=None):
+    """Identify the delivered call site that prompted this particular definition read."""
+    tool = proposal['tool']
+    bridge = packet.get('discovery_bridge')
+    if (packet.get('discovery_question_version') != 1 or tool['kind'] != 'read'
+            or tool.get('cursor') or not (proposal['remaining'] or bridge)):
+        return None
+    candidates = {}
+    for address in packet.get('visible_call_targets', ()):
+        if (address['path'], address['line']) != (tool['target'], tool['line']):
+            continue
+        questions = [gap.strip() for gap in proposal['remaining'] if gap.strip()]
+        names_symbol = re.compile(r'(?<!\w)' + re.escape(address['name']) + r'(?!\w)', re.I)
+        if bridge and any((item['name'], item['path'], item['line']) ==
+                          (address['name'], address['path'], address['line']) for item in bridge['unread_calls']):
+            peers = [peer['question'] for peer in bridge.get('peer_questions', ())
+                     if names_symbol.search(peer['question'])]
+            questions = peers if len(peers) == 1 else [bridge['question']]
+        if not questions:
+            return None
+        named = [gap for gap in questions if names_symbol.search(gap)]
+        if len(questions) > 1 and len(named) != 1:
+            continue
+        for page in packet['evidence']:
+            if ((read_pages is None or page['id'] in read_pages)
+                    and page['path'] == address['caller_path'] and page['line'] <= address['caller_line']
+                    < page['line'] + len(page['text'].splitlines())):
+                question = {'question': (named or questions)[0], 'symbol': address['name'],
+                            'caller_page': page['id'], 'line': address['line']}
+                if 'target_sha256' in address:
+                    question['target_sha256'] = address['target_sha256']
+                candidates[address['caller_path'], address['caller_line'], address['name']] = question
+                break
+    return next(iter(candidates.values())) if len(candidates) == 1 else None
+
+
+def checkpoint_receipts(s, sid, p, *, include_questions=False):
     """Resolve the repository effects of the admitted, completed discovery chain."""
     checkpoint = p.get('evidence_discovery')
     if not checkpoint: return []
@@ -972,9 +1196,26 @@ def checkpoint_receipts(s, sid, p):
                          "AND payload_json=?", (canonical({'session': sid, 'owner': p['snapshot_owner'],
                                                           'checkpoint': checkpoint}),)).fetchone()
     if not audit: raise InvalidUpdate('Evidence discovery checkpoint was not committed')
-    if (p.get('discovery_notes_unverified') != _notes(accepted)
-            or p.get('discovery_coverage') != _coverage(s, sid, p, accepted, receipts, checkpoint['stop_reason'])):
+    coverage = _coverage(s, sid, p, accepted, receipts, checkpoint['stop_reason'])
+    original = p.get('discovery_coverage')
+    # Saved reviews that recorded a generic rejection retain their original
+    # projection. Every supplied detail must otherwise match the durable ledger.
+    exchange = coverage.get('bridge_exchange') or {}
+    if 'rejection' in exchange and isinstance(original, dict):
+        old_exchange = (original.get('bridge_exchange') or {})
+        if 'rejection' not in old_exchange and 'rejected_questions_unverified' not in old_exchange:
+            exchange.pop('rejection')
+            exchange.pop('rejected_questions_unverified', None)
+    if p.get('discovery_notes_unverified') != _notes(accepted) or original != coverage:
         raise InvalidUpdate('Evidence discovery notes or coverage changed')
+    if include_questions:
+        read_pages = {page['id'] for record in receipts if record['operation']['kind'] == 'read'
+                      for page in record['result'].get('excerpts', ())}
+        by_invocation = {iid: question for iid, packet, proposal in accepted
+                         if (question := _question_read(packet, proposal, read_pages))}
+        receipts = [dict(record, question_read=question)
+                    if (question := by_invocation.get(record['operation'].get('invocation_id'))) else record
+                    for record in receipts]
     return receipts
 
 
@@ -1044,7 +1285,8 @@ def check_request(s, sid, p):
         raise InvalidUpdate('Evidence discovery catalog or tool feedback changed')
     if p['repository']['operations_remaining'] != max(0, repo.usage(s, sid)['limit'] - repo.usage(s, sid)['used']):
         raise InvalidUpdate('Evidence discovery operation allocation changed')
-    accepted = _accepted(s, sid, history(s, sid, key))
+    records = history(s, sid, key)
+    accepted = _accepted(s, sid, records)
     previous = accepted[-1][0] if accepted else None
     if p.get('discovery_previous') != previous or p.get('derived_from') != ([previous] if previous else []):
         raise InvalidUpdate('Evidence discovery previous checkpoint changed')
@@ -1103,15 +1345,51 @@ def check_request(s, sid, p):
     from static_runtime import load_partition
     from chat_runtime import excerpts
     initial = p.get('initial_excerpt_bytes')
-    if type(initial) is not int or not 64 <= initial <= 65536:
+    symbol_first = bool(plan and plan['version'] == SYMBOL_PLAN)
+    if type(initial) is not int or not (initial == 0 if symbol_first else 64 <= initial <= 65536):
         raise InvalidUpdate('Invalid discovery initial source allocation')
     data = load_partition(s, sid, p['workspace'], p['snapshot_receipts'], p['snapshot_owner'])
     if questions:
-        from review_source_targets import visible_call_targets
-        if p.get('visible_call_targets') != visible_call_targets(data, p['evidence'], names):
+        from review_source_targets import checked_address_maps, visible_call_targets
+        imported = (checked_address_maps(s, sid, p['import_address_maps']).values()
+                    if 'import_address_maps' in p else None)
+        if p.get('visible_call_targets') != visible_call_targets(data, p['evidence'], names, imported_maps=imported):
             raise InvalidUpdate('Discovery question call addresses differ from the supplied source')
-    elif 'visible_call_targets' in p:
+    elif 'visible_call_targets' in p or 'import_address_maps' in p:
         raise InvalidUpdate('Discovery call addresses require a question profile')
+    child_start = p.get('discovery_child_start', 0)
+    if type(child_start) is not int or not 0 <= child_start <= len(p.get('child_results', [])):
+        raise InvalidUpdate('Invalid discovery child-note window')
+    if p.get('child_results'):
+        from subagent_runtime import joined_results
+        expected = joined_results(s, sid, p['orchestration_parent'],
+            [item['invocation_id'] for item in p['child_results']], p['request'], note_version=3)
+        if p['child_results'] != expected:
+            raise InvalidUpdate('Discovery child retrieval context changed')
+    from discovery_control import recovery_feedback
+    bridge = None
+    post_tool = None
+    if plan and plan['version'] in BRIDGE_PLANS:
+        if plan['version'] == 8 and plan['joined_invocations'] != [child['invocation_id'] for child in p.get('child_results', ())]:
+            raise InvalidUpdate('Discovery recovery differs from its joined child session')
+        if p.get('discovery_control_version') != 1:
+            raise InvalidUpdate('Discovery recovery requires its committed control profile')
+        exchange = _bridge_exchange(s, sid, records, accepted, current_receipts)
+        if exchange and accepted and accepted[-1][2]['tool']['kind'] in ('report', 'clarify'):
+            raise InvalidUpdate('Discovery already returned its qualified answer to the writer')
+        step = _acquisition_step(plan, p['discovery_control'], exchange)
+        if step == 'finish':
+            raise InvalidUpdate('Discovery recovery is unavailable at this checkpoint')
+        if step == 'offer':
+            bridge = recovery_feedback(p, current_receipts, include_peers=plan['version'] == 8)
+        post_tool = _reply_result(exchange, current_receipts, p)
+        if post_tool:
+            effect = next(r for r in current_receipts if r['id'] == exchange['receipt_id'])
+            _entries(s, sid, p['workspace'], [effect])
+    if ('discovery_bridge' in p) != (bridge is not None) or canonical(p.get('discovery_bridge')) != canonical(bridge):
+        raise InvalidUpdate('Discovery bridge differs from the current task, source receipts or available definitions')
+    if ('discovery_reply_result' in p) != (post_tool is not None) or canonical(p.get('discovery_reply_result')) != canonical(post_tool):
+        raise InvalidUpdate('Discovery reply result differs from the verified recovery tool')
     if p.get('initial_excerpts') != excerpts(data['sources'], p['request'], initial,
                                            data['graph'], whole_lines=True, recipe_version=3):
         raise InvalidUpdate('Discovery initial source snapshot changed')
@@ -1175,20 +1453,12 @@ def check_request(s, sid, p):
                                      units[:len(saved['prefix'])] if active else [], units)
     elif selection_version != 1:
         raise InvalidUpdate('Unsupported discovery selection profile')
-    child_start = p.get('discovery_child_start', 0)
-    if type(child_start) is not int or not 0 <= child_start <= len(p.get('child_results', [])):
-        raise InvalidUpdate('Invalid discovery child-note window')
-    if p.get('child_results'):
-        from subagent_runtime import joined_results
-        expected = joined_results(s, sid, p['orchestration_parent'],
-            [item['invocation_id'] for item in p['child_results']], p['request'], note_version=3)
-        if p['child_results'] != expected:
-            raise InvalidUpdate('Discovery child retrieval context changed')
     if p.get('memory') != memory(s, p, Budget(**p['memory_budget'])):
         raise InvalidUpdate('Discovery pinned conversation context changed')
+    return current_receipts
 
 
-def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targeted=False):
+def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targeted=False, mapped_pages=()):
     p['discovery_owner'] = machine.ACTIVE.get()
     p['discovery_selection_version'] = SELECTION_VERSION
     machine.checked(s, p['discovery_owner'])
@@ -1243,16 +1513,19 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
         if receipt['result']['status'] != 'ok':
             return _finish(s, sid, p, key, accepted, receipts, 'operation_failed')
         return {'complete': False, 'checkpoint': _state(key, accepted, receipts, skipped_targets=skipped), 'token_usage': None, 'result': None}
+    exchange = _bridge_exchange(s, sid, records, accepted, receipts) if plan and plan['version'] in BRIDGE_PLANS else None
+    if exchange and exchange['status'] != 'inspected':
+        return _finish_bridge(s, sid, p, key, records, accepted, receipts)
     if accepted and accepted[-1][2]['tool']['kind'] in ('report', 'clarify'):
         return _finish(s, sid, p, key, accepted, receipts,
                        'evidence_complete' if accepted[-1][2]['tool']['kind'] == 'report' else 'clarification')
     questions = bool(plan and plan['version'] >= 5)
     if questions:
-        from section_synthesis import OUTLINE
+        from section_synthesis import REPORT_CALL_FLOOR
         from review_budget import decision
         # Protect one writing and one checking call per section. Actual sentence
         # checks can consume more; this is a floor, not a new task reservation.
-        cost = {'calls': 1 + 2 * len(OUTLINE), 'operations': 1}
+        cost = {'calls': 1 + REPORT_CALL_FLOOR, 'operations': 1}
         frames = machine.gates(s, owner['id'], cost)
         task_gate = decision(s, sid, cost)
         if any(f['decision'] != 'ALLOW' for f in frames + ([task_gate] if task_gate else [])):
@@ -1266,6 +1539,7 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
     if remaining_ops['decision'] != 'ALLOW': return _finish(s, sid, p, key, accepted, receipts, 'budget_boundary')
     names = review_catalog(s, sid, p)
     controlled = bool(GOVERNOR_VERSION == 1 and SELECTION_VERSION == 3)
+    bridge = False
     if controlled:
         # Verify current source before deriving any navigation recommendation.
         _entries(s, sid, p['workspace'], receipts)
@@ -1273,7 +1547,9 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
         progress = observe(sid, p, key, receipts, len(names))
         from karma_adapter import KarmaAdapter
         routing = KarmaAdapter().discovery(progress)
-        if routing['decision'] in ('BRIDGE', 'FIN') and routing['suggested_recovery'] == 'synthesize_partial':
+        step = _acquisition_step(plan, {'kernel': routing, 'progress': progress}, exchange)
+        bridge = step == 'offer'
+        if step == 'finish':
             return _finish(s, sid, p, key, accepted, receipts, 'governor_repeated_acquisition',
                            control={'version': 1, 'reason': 'persistent_acquisition_stagnation', 'kernel': routing})
     writer = writer_provider or provider
@@ -1316,6 +1592,10 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
         packet['initial_excerpt_bytes'] = max(64, min(65536, provider.budget.input_limit // 4))
         if questions:
             packet['initial_excerpt_bytes'] = min(1024, packet['initial_excerpt_bytes'])
+        if plan and plan['version'] == SYMBOL_PLAN:
+            # The receipted caller is the source handoff. Supplying unrelated
+            # file bodies here would preempt the model's next source selection.
+            packet['initial_excerpt_bytes'] = 0
         packet['initial_excerpts'] = excerpts(data['sources'], p['request'], packet['initial_excerpt_bytes'],
                                                data['graph'], whole_lines=True, recipe_version=3)
         if p.get('child_results'):
@@ -1357,10 +1637,21 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
                                        provider.budget.response_reserve)
             if repair:
                 packet['discovery_reasoning_repair'] = repair
+        imported = None
+        if questions:
+            from review_source_targets import checked_address_maps, imported_address_receipts, visible_call_targets
+            address_receipts = imported_address_receipts(data, packet['evidence'], names, mapped_pages)
+            maps = checked_address_maps(s, sid, address_receipts, skip_stale=True)
+            packet['import_address_maps'] = list(maps)
+            imported = maps.values()
         while True:
             if questions:
-                from review_source_targets import visible_call_targets
-                packet['visible_call_targets'] = visible_call_targets(data, packet['evidence'], names)
+                packet['visible_call_targets'] = visible_call_targets(data, packet['evidence'], names, imported_maps=imported)
+                if bridge:
+                    from discovery_control import recovery_feedback
+                    packet['discovery_bridge'] = recovery_feedback(packet, receipts, include_peers=plan['version'] == 8)
+                if post_tool := _reply_result(exchange, receipts, packet):
+                    packet['discovery_reply_result'] = post_tool
             if packet.get('discovery_reasoning_version') == 1:
                 bind(provider, packet, bounded_selection=True)
             packet['source_paths'] = sorted({e['path'] for e in packet['evidence']})
@@ -1475,11 +1766,16 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
         usage = result.get('token_usage')
         if not result['admission']['admitted']:
             s.event(run, 'FIN', {'reason': 'discovery_proposal_withheld'})
+            if bridge:
+                finished = _finish_bridge(s, sid, p, key, history(s, sid, key), accepted, receipts)
+                finished.update(token_usage=usage, result=result)
+                return finished
             return {'complete': False, 'checkpoint': _state(key, accepted, receipts, skipped_targets=skipped), 'token_usage': usage, 'result': result}
         s.event(run, 'ALLOW', {'reason': 'discovery_decision', 'invocation_id': result['invocation_id']})
         # A durable break after the decision prevents multiple expensive calls
         # in one bridge request. The next step recovers/executes this exact tool.
-        accepted = _accepted(s, sid, history(s, sid, key))
+        records = history(s, sid, key)
+        accepted = _accepted(s, sid, records)
         tool = result['accepted_output']['tool']
         if tool['kind'] in ('read', 'search', 'list'):
             try:
@@ -1498,7 +1794,15 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
             if receipt['result']['status'] != 'ok':
                 finished = _finish(s, sid, p, key, accepted, receipts, 'operation_failed')
                 finished.update(token_usage=usage, result=result); return finished
-            return {'complete': False, 'checkpoint': _state(key, accepted, receipts, skipped_targets=skipped), 'token_usage': usage, 'result': result}
+            continuing = {'complete': False, 'checkpoint': _state(key, accepted, receipts, skipped_targets=skipped),
+                          'token_usage': usage, 'result': result}
+            if bridge:
+                continuing['bridge_status'] = _bridge_exchange(s, sid, records, accepted, receipts)['status']
+            return continuing
+        if bridge:
+            finished = _finish_bridge(s, sid, p, key, records, accepted, receipts)
+            finished.update(token_usage=usage, result=result)
+            return finished
         finished = _finish(s, sid, p, key, accepted, receipts,
             'evidence_complete' if tool['kind'] == 'report' else 'clarification')
         finished.update(token_usage=usage, result=result); return finished

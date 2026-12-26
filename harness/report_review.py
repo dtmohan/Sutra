@@ -6,6 +6,7 @@ agreement nor a quote proves semantic correctness. The STP kernel is unchanged.
 """
 import copy
 import json
+import re
 import uuid
 from context_manager import InvalidUpdate, ContextBudgetExceeded, canonical, sha
 from paging import PageFault
@@ -95,6 +96,79 @@ def legacy_validate(s, sid, p, proposal):
             'provisional': True}
 
 
+def _published_report(draft, verdicts, citations):
+    """Build the public report from approved claims and their own cited evidence."""
+    from review_return_claims import ReturnClaimPublication
+    result = copy.deepcopy(draft)
+    evidence = {row['id']: row for rows in citations.values() for row in rows}
+    checker = ReturnClaimPublication(evidence)
+    accepted = {key for key, value in verdicts.items() if value['verdict'] == 'supported'}
+    rejected = [{'claim': key, 'verdict': value['verdict'], 'reason': value['reason']}
+                for key, value in verdicts.items() if key not in accepted]
+    projected = {}
+
+    def render(key, text, *, next_step=False):
+        ids = [row['id'] for row in citations[key]]
+        parts = [text] if next_step else re.split(r'(?<=[.!?])(\s+)(?=[A-Z0-9`])', text)
+        for i in range(0, len(parts), 2):
+            locations = {}
+            replacement = checker.project(parts[i], ids, locations=locations)
+            if replacement is not None:
+                checked = projected.setdefault(key, {})
+                for eid, lines in locations.items():
+                    checked.setdefault(eid, set()).update(lines)
+                # A source rule can motivate checking both branches; it cannot
+                # establish that the writer's proposed optimization is warranted.
+                parts[i] = 'Verify the return behavior. ' + replacement if next_step else replacement
+        return ''.join(parts)
+
+    report = result['report']
+    if 'overview' in accepted:
+        report['overview'] = render('overview', report['overview'])
+    else:
+        report['overview'] = 'This review covers the supplied source excerpts. Claims the reviewer could not support have been omitted; the full coverage and review record remain available in the details.'
+    for section, fields in (('components', ('name', 'responsibility')), ('flow', ('description',)),
+                            ('strengths', ('observation', 'implication')), ('risks', ('observation', 'implication')),
+                            ('next_steps', ())):
+        rows = []
+        for index, item in enumerate(report[section]):
+            key = f'{section}/{index}'
+            if key in accepted:
+                if fields:
+                    item.update({field: render(key, item[field]) for field in fields})
+                else:
+                    item = render(key, item, next_step=True)
+                rows.append(item)
+        report[section] = rows
+    result['answer'] = report['overview']
+    result['summary'] = report['overview'][:320]
+    if rejected:
+        result['remaining'] = ['Check omitted report claims against fuller source evidence.']
+    elif projected:
+        # The draft's free-form remaining notes do not have their own source bindings.
+        result['remaining'] = list(report['next_steps'])
+    return result, accepted, rejected, projected
+
+
+def _projection_note(checked):
+    if not checked:
+        return ''
+    noun = 'claim group' if len(checked) == 1 else 'claim groups'
+    return f' The host checked conditional return wording against the cited source for {len(checked)} {noun}.'
+
+
+def _published_evidence(key, rows, workspace, projected):
+    entries = []
+    for row in rows:
+        entry = {'claim': key, 'id': row['id'], 'path': row['path'], 'workspace': workspace,
+                 'start_line': row['start_line'], 'end_line': row['end_line']}
+        lines = projected.get(key, {}).get(row['id'])
+        if lines:
+            entry['return_lines'] = sorted(lines)
+        entries.append(entry)
+    return entries
+
+
 def legacy_published(s, sid, candidate_id, reviewer_id):
     draft, _, source = candidate(s, sid, candidate_id)
     reviewed = s.load_result(sid, reviewer_id)
@@ -103,25 +177,36 @@ def legacy_published(s, sid, candidate_id, reviewer_id):
     p = json.loads(s.db.execute('SELECT payload_json FROM deliveries WHERE id=?', (env['delivery_id'],)).fetchone()[0])
     if p['candidate_id'] != candidate_id: raise InvalidUpdate('Architecture review belongs to another draft')
     request_check(s, sid, p)
-    result = copy.deepcopy(draft)
     verdicts = reviewed['claims']
-    accepted = {key for key, value in verdicts.items() if value['verdict'] == 'supported'}
-    rejected = [{'claim': key, 'verdict': value['verdict'], 'reason': value['reason']}
-                for key, value in verdicts.items() if key not in accepted]
-    if 'overview' not in accepted:
-        result['report']['overview'] = 'This review covers the supplied source excerpts. Claims the reviewer could not support have been omitted; the full coverage and review record remain available in the details.'
-    for section in ('components', 'flow', 'strengths', 'risks', 'next_steps'):
-        result['report'][section] = [item for i, item in enumerate(draft['report'][section]) if section + '/' + str(i) in accepted]
+    # These receipts bind exact quotes. Use only the quoted source, even when
+    # another line in the same file would give a more informative rule.
+    citations = {}
+    for key, row in verdicts.items():
+        if row['verdict'] != 'supported':
+            continue
+        quotes = []
+        for cite in row['evidence']:
+            path, quote = cite['path'], cite['quote']
+            body = source['excerpts'][path]
+            start = source.get('excerpt_locations', {}).get(path, {}).get('start_line')
+            offset = body.find(quote)
+            line = (start + body.count('\n', 0, offset) if type(start) is int and offset >= 0
+                    and body.find(quote, offset + 1) < 0 else None)
+            quotes.append({'id': sha(canonical([path, quote])), 'path': path, 'text': quote, 'start_line': line,
+                           'end_line': line + quote.rstrip('\n').count('\n') if line else None})
+        citations[key] = quotes
+    result, accepted, rejected, projected = _published_report(draft, verdicts, citations)
     note = (str(len(accepted)) + ' of ' + str(len(verdicts)) + ' claim groups supported by the reviewer; '
             + str(len(rejected)) + ' omitted. ' + label(p['reviewer_selection']))
-    result['publication_note'] = note
-    result['answer'] = result['report']['overview']
-    result['summary'] = result['report']['overview'][:320]
-    result['remaining'] = ['Check omitted report claims against fuller source evidence.'] if rejected else draft['remaining']
+    result['publication_note'] = note + _projection_note(projected)
+    if projected:
+        result['claim_evidence'] = [entry for key in sorted(projected)
+                                    for entry in _published_evidence(key, citations[key], source['workspace'], projected)]
     return result, {'status': 'reviewed_with_omissions' if rejected else 'reviewed',
                     'reviewer_id': reviewer_id, 'candidate_id': candidate_id,
                     'independence': p['reviewer_selection'], 'supported': len(accepted),
-                    'total': len(verdicts), 'omitted': rejected, 'semantic_correctness_verified': False}
+                    'total': len(verdicts), 'omitted': rejected, 'semantic_correctness_verified': False,
+                    **({'return_claim_checks': sorted(projected)} if projected else {})}
 
 
 
@@ -242,13 +327,12 @@ def published(s, sid, candidate_id, reviewer_id):
         selected = next((v for v in values if v['verdict'] == 'contradicted'), None)
         selected = selected or next((v for v in values if v['verdict'] == 'supported'), values[0])
         verdicts[key] = selected
-    accepted = {key for key, value in verdicts.items() if value['verdict'] == 'supported'}
-    rejected = [{'claim': key, 'verdict': value['verdict'], 'reason': value['reason']} for key, value in verdicts.items() if key not in accepted]
-    result = copy.deepcopy(draft)
-    if 'overview' not in accepted:
-        result['report']['overview'] = 'This review covers the supplied source excerpts. Claims the reviewer could not support have been omitted; the full coverage and review record remain available in the details.'
-    for section in ('components', 'flow', 'strengths', 'risks', 'next_steps'):
-        result['report'][section] = [item for i, item in enumerate(draft['report'][section]) if section + '/' + str(i) in accepted]
+    # A supported opinion may cite the decisive return on a later evidence page.
+    # Contradictions from any page still veto the whole claim before projection.
+    citations = {key: list({row['id']: row for opinion in opinions[key] if opinion['verdict'] == 'supported'
+                           for row in opinion['evidence']}.values())
+                 for key, verdict in verdicts.items() if verdict['verdict'] == 'supported'}
+    result, accepted, rejected, projected = _published_report(draft, verdicts, citations)
     models = sorted({v['reviewer_model'] for v in selections})
     result['publication_note'] = (str(len(accepted)) + ' of ' + str(len(verdicts)) + ' claim groups supported after '
         + str(len(ids)) + ' source pages; ' + str(len(rejected)) + ' omitted. Reviewer models: ' + ', '.join(models)
@@ -272,18 +356,16 @@ def published(s, sid, candidate_id, reviewer_id):
                       'ended before evidence discovery was complete')
         result['publication_note'] += (' Evidence discovery ' + reason +
                                       '; this report covers a partial source sample.')
-    result['claim_evidence'] = [{'claim': key, 'id': entry['id'], 'path': entry['path'],
-                               'start_line': entry['start_line'], 'end_line': entry['end_line'],
-                               'workspace': source['workspace']}
-                              for key in sorted(accepted) for entry in verdicts[key]['evidence']]
-    result['answer'] = result['report']['overview']; result['summary'] = result['report']['overview'][:320]
-    result['remaining'] = ['Check omitted report claims against fuller source evidence.'] if rejected else draft['remaining']
+    result['publication_note'] += _projection_note(projected)
+    result['claim_evidence'] = [entry for key in sorted(accepted) for entry in _published_evidence(
+        key, citations[key] if key in projected else verdicts[key]['evidence'], source['workspace'], projected)]
     return result, {'status': 'reviewed_with_omissions' if rejected else 'reviewed', 'reviewer_id': reviewer_id,
         'reviewer_ids': list(ids.values()), 'review_page_count': len(ids), 'candidate_id': candidate_id,
         'independence': selections[-1], 'reviewer_selections': selections,
         'all_reviewers_distinct': all(x['weight_relation'] == 'different' for x in selections),
         'supported': len(accepted), 'total': len(verdicts), 'omitted': rejected,
         'claim_reviews': opinions, 'semantic_correctness_verified': False,
+        **({'return_claim_checks': sorted(projected)} if projected else {}),
         **({'discovery_coverage': copy.deepcopy(discovery)} if discovery else {})}
 
 

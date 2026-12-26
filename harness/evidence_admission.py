@@ -322,6 +322,18 @@ def workspace_target(proposal, prompt):
     if proposal.get('operation') != 'read':
         return proposal, *workspace_roots(proposal)
     paths = proposal.get('paths', [])
+    # A backticked symbol in a call or declaration is code, not a quoted
+    # directory grant. Preserve genuine filenames and explicit directory syntax.
+    def reference(match):
+        prior, after = prompt[:match.start()], prompt[match.end():]
+        if re.search(r'\b(?:directory|folder|file|under|in|within|inside|from|beneath|across)\s+$', prior, re.I):
+            return match.group()
+        if (re.search(r'\b(?:function|method|symbol)\s+$', prior, re.I)
+                or re.match(r'\s*(?:\(|(?:is\s+)?called\b|calls?\b|returns?\b)', after, re.I)):
+            return ' ' * len(match.group())
+        return match.group()
+
+    prompt = re.sub(r'`[A-Za-z_$][\w$]*`', reference, prompt)
     # A filename, quoted directory or slash-delimited directory is an explicit
     # target even when the router mistakenly asks for the whole workspace.
     from repository_tools import EXTENSIONS

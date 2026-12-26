@@ -15,6 +15,49 @@ from review_source_targets import select
 import test_review_discovery as fixture
 
 
+class FocusedCallTargets(unittest.TestCase):
+    def test_different_questions_select_different_implementations_and_preserve_slots(self):
+        from static_analysis import analyze
+        sources = {'service.py': """def invoice_total(invoice):
+    return sum(invoice)
+def tax_total(invoice):
+    return invoice * 2
+def build_invoice(invoice):
+    return invoice_total(invoice) + tax_total(invoice)
+
+def read_upload(upload):
+    return bytes(upload)
+def encrypt_archive(data):
+    return list(data)
+def archive_upload(upload):
+    return encrypt_archive(read_upload(upload))
+
+def start(event):
+    return build_invoice(event) if event else archive_upload(event)
+""", 'cli.py': 'VERSION = 12\n'}
+        data = {'sources': sources, 'graph': analyze(sources)}
+        for request, expected in [('How is invoice tax calculated?', 5),
+                                  ('How does upload encryption handle an archive?', 12)]:
+            old = select(data, sources, request, version=5)
+            new = select(data, sources, request, version=6)
+            self.assertEqual([(r['role'], r['path'], r['line']) for r in new],
+                             [('requested_implementation', 'service.py', expected), ('entry', 'service.py', 16)])
+            self.assertLessEqual(len(new), len(old))
+            self.assertTrue(all(r['profile'] in [o['profile'] for o in old] for r in new))
+            # The paid map may contain files excluded from the readable catalog.
+            restricted = select(data, ['cli.py'], request, version=6)
+            self.assertTrue(all(row['path'] == 'cli.py' for row in restricted))
+        for request in ('Explain the architecture and what it does.', 'What happens with a pipe?',
+                        'Review service.py and describe invoice tax'):
+            self.assertEqual(select(data, sources, request, version=6),
+                             select(data, sources, request, version=5))
+        # Two equally good copies cannot identify a unique implementation.
+        sources['other.py'] = sources['service.py']
+        ambiguous = {'sources': sources, 'graph': analyze(sources)}
+        self.assertEqual(select(ambiguous, sources, 'How is invoice tax calculated?', version=6),
+                         select(ambiguous, sources, 'How is invoice tax calculated?', version=5))
+
+
 class TargetedDiscoveryTests(unittest.TestCase):
     setUp = fixture.DiscoveryToolTests.setUp
     tearDown = fixture.DiscoveryToolTests.tearDown
@@ -144,6 +187,7 @@ class TargetedDiscoveryTests(unittest.TestCase):
                 if result['complete']:
                     break
         self.assertEqual([p['discovery_question_version'] for p in self.calls], [1, 1])
+        self.assertEqual(discovery._target_plan(self.s, sid, before['key'])['version'], 5)
         self.assertEqual(result['checkpoint']['stop_reason'], 'evidence_complete')
         self.assertEqual(before['key'], result['checkpoint']['key'])
         self.assertEqual(before['receipts'], result['checkpoint']['receipts'])

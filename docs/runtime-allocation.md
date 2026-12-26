@@ -46,9 +46,16 @@ The inventory fields come from [Ollama's running-model API](https://docs.ollama.
 For workspace children, synthesis and coding, a capacity refusal **before
 inference** can propose the next smaller configured tier. The central state
 machine records `RESOURCE_MODEL_FALLBACK` after kernel and remaining-allocation
-checks. There are at most two selections per workflow, including across reload
-and Resume. Equal-size or larger candidates, repeated names and known aliases of
-the same weights are skipped. Explicit low/mid/high selections remain fixed.
+checks. All source partitions share a ceiling of two automatic fallback
+selections. Synthesis and coding each have a separate ceiling of two. The
+receipts carry across reload and Resume. Equal-size or larger candidates,
+repeated candidates for the same owner and known aliases of the same weights
+are skipped. Explicit Low, Mid and High selections remain fixed.
+
+For an architecture review, Auto assigns source extraction to Low and requests
+High for synthesis once source evidence is available. A partition's fallback
+applies only to that partition and its configured models. The parent uses a
+fresh capacity check for its own synthesis.
 
 The next workflow step selects fresh source and Smriti pages for that model and
 passes through the ordinary invocation gateway. The original task, pinned

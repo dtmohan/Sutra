@@ -22,6 +22,10 @@ The request continues in the same chat. Sutra remembers the workspace grant.
 Use Sutra: Workspace Access… to review it or Sutra: Revoke Workspace Access
 to remove it. Edits, tests and browser checks need separate confirmation.
 
+For supported branch questions, chat offers a one-time check after source
+inspection. Accept to measure the specified cases or decline to continue
+the source review.
+
 SETTINGS AND RECOVERY
 
 - Click Sutra in the status bar for chat, workspace access, model and

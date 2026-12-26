@@ -2,7 +2,7 @@ import shutil
 import unittest
 from unittest.mock import patch
 
-from assessment_verification import source_check
+from assessment_verification import return_field_analysis, source_check
 
 NODE = shutil.which('node')
 
@@ -40,3 +40,87 @@ app.post("/api/compute", (req, res) => {
         self.assertIn('ValueError("empty key")', hit['text'])
         self.assertIsNone(check('def f(key):\n    if key:\n        return g(key)'))
         self.assertIsNone(check('def f(x):\n    if x:\n        pass\n    return False'))
+
+@unittest.skipUnless(NODE, 'TypeScript parser requires Node')
+class ReturnFieldAnalysisTests(unittest.TestCase):
+    def parse(self, source):
+        with patch.dict('os.environ', KARMA_NODE=NODE):
+            return return_field_analysis({'path': 'example.ts', 'start_line': 101, 'text': source})
+
+    def test_complete_hit_return_in_excerpt_with_partial_later_code(self):
+        result = self.parse("""function snapshot(): Snapshot {
+  if (stored) {
+    const result = calculate();
+    return {
+      ...stored,
+      data: {
+        ...stored.data,
+        rank: (stored.data.rank ?? result.rank),
+        time: result.time
+      }
+    };
+  }
+  const next = incomplete(""")
+        self.assertEqual(result['status'], 'incomplete')
+        self.assertEqual(result['facts'], [{'function':'snapshot', 'guards':['stored'],
+            'field':'data.rank', 'preferred':'stored.data.rank', 'fallback':'result.rank',
+            'line':108, 'return_line':104, 'direct':{'data.time':'result.time'}}])
+        self.assertFalse(result['unresolved'])
+        clipped_after_semicolon = self.parse('function get(){ return {rank: a.rank ?? b.rank};')
+        self.assertEqual(clipped_after_semicolon['facts'][0]['field'], 'rank')
+
+    def test_only_returned_final_fields_are_observed(self):
+        result = self.parse("""function pick(stored, fresh) {
+  const ignored = { rank: stored.rank ?? fresh.rank };
+  const text = "return { rank: stored.rank ?? fresh.rank };";
+  // return { rank: stored.rank ?? fresh.rank };
+  if (stored) return {
+    data: { old: stored.old ?? fresh.old }, ...extra, direct: stored.direct ?? fresh.direct,
+    removed: stored.removed ?? fresh.removed, removed: fresh.removed
+  };
+  return { nested: { rank: stored.rank ?? fresh.rank, [which]: other }, mode: fresh.mode };
+}""")
+        self.assertEqual(result['status'], 'parsed')
+        self.assertEqual([(f['field'], f['direct']) for f in result['facts']],
+                         [('direct', {'removed':'fresh.removed'})])
+        self.assertEqual(set(result['unresolved']), {'data.old', 'nested.rank'})
+
+    def test_clipped_property_quotes_asi_and_uncertain_control_flow_cannot_supply_fact(self):
+        for source in (
+                'function x(){ return { rank: recorded.rank ??',
+                'function x(){ return { rank: recorded.rank ?? current.rank',
+                'function x(){ return\n { rank: recorded.rank ?? current.rank }; }',
+                'function x(){ return "return { rank: recorded.rank ?? current.rank };"; }',
+                'function x(){ try { return { rank: left.rank ?? right.rank }; } finally { return other; } }'):
+            self.assertEqual(self.parse(source)['facts'], [], source)
+        result = self.parse('function x(){ return { rank: stored.rank ?? calculate() }; }')
+        self.assertFalse(result['facts'])
+        self.assertEqual(result['unresolved'], ['rank'])
+
+    def test_orphan_return_retains_unresolved_fields_without_inferring_enclosing_control_flow(self):
+        old_quote = self.parse('return { data: { level: stored.level ?? fresh.level }, now: fresh.now };')
+        self.assertEqual(old_quote, {'status':'parsed', 'facts':[], 'unresolved':['data.level']})
+        nested = self.parse('if (hit) { return { level: cached.level ?? newLevel }; }')
+        self.assertEqual(nested['facts'], [])
+        self.assertEqual(nested['unresolved'], ['level'])
+        as_text = self.parse('const note = "return {level: old.level ?? newLevel};";')
+        self.assertEqual(as_text['unresolved'], [])
+
+    def test_branches_have_separate_scope_and_line_references(self):
+        result = self.parse("""
+function first(stored) {
+  if (stored) { return { value: stored.v ?? current.v, time: current.t }; }
+  else { return { value: current.v ?? config.v, time: config.t }; }
+}
+function second() { return { value: process.v ?? defaultValue }; }
+""")
+        self.assertEqual([(f['function'], f['guards'], f['preferred'], f['direct']) for f in result['facts']], [
+            ('first', ['stored'], 'stored.v', {'time':'current.t'}),
+            ('first', ['!(stored)'], 'current.v', {'time':'config.t'}),
+            ('second', [], 'process.v', {})])
+
+    def test_missing_parser_and_unsupported_language_are_distinct(self):
+        unit = {'path':'a.ts', 'text':'function f(){return { id: a.id ?? b.id };}', 'start_line':1}
+        with patch.dict('os.environ', KARMA_NODE=''):
+            self.assertEqual(return_field_analysis(unit)['status'], 'unavailable')
+            self.assertEqual(return_field_analysis(dict(unit, path='a.md'))['status'], 'not_applicable')

@@ -307,7 +307,7 @@ class SharedReviewResumeTests(unittest.TestCase):
 
     def check_missing_next_step(self, *, available, malformed=False, source_guard=False, accepted=False, duplicate=False):
         if source_guard:
-            for i in range(4):
+            for i in range(1 if duplicate else 4):
                 (self.ws / f'part{i}.py').write_text(f'def part{i}(count):\n    if count < 0:\n'
                                                    '        return "denied"\n    return "OK"\n')
         calls = []
@@ -321,9 +321,9 @@ class SharedReviewResumeTests(unittest.TestCase):
                         eid = packet['section_sources'][section_synthesis.ASSESSMENT_INDEX][0]
                         check = proposed_check(packet, eid)
                         if duplicate:
-                            scope = {key: dict(unit, end_line=unit['start_line'] + len(unit['text'].splitlines()) - 1)
-                                     for key, unit in packet['evidence'].items()}
-                            eid = section_synthesis._observable_boundary(scope, packet['request'], include_returns=True)[0]
+                            # The duplicate case includes exactly one guarded
+                            # function. Quote its assessment source directly.
+                            assert 'if count < 0:' in packet['evidence'][eid]['text']
                             check = {'source': eid, 'anchor': 'count < 0',
                                      'action': 'Call the function with a value for which count < 0.',
                                      'observe': 'Check that its return value equals "denied".'}

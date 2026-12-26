@@ -127,9 +127,11 @@ def _remote_candidate(models, failed, history, proof):
     return None
 
 
-def effective(data, models, requested):
+def effective(data, models, requested, phase, owner):
+    """A capacity refusal applies only to the work and configured tiers that encountered it."""
     saved=data.get('resource_fallback') or {}
-    if requested=='auto' and saved.get('models')==models:
+    if (requested=='auto' and saved.get('models')==models and saved.get('phase')==phase
+            and owner and saved.get('owner')==owner):
         return 'resource-'+saved['tier']
     return requested
 
@@ -144,13 +146,17 @@ def propose(s, fid, data, request, state, phase):
         return None
     models=request.get('models') or {};plan=runtime.get('plan') or {};failed=plan.get('model')
     if set(models)!=set(TIERS) or failed not in models.values():return None
-    history=[e for e in machine.events(s,fid) if e['kind']=='RESOURCE_MODEL_FALLBACK']
+    # All partitions share a bounded number of automatic switches. Synthesis
+    # gets its own admission even if a partition exhausted those switches.
+    history=[e for e in machine.events(s,fid) if e['kind']=='RESOURCE_MODEL_FALLBACK'
+             and e['data']['resource_fallback'].get('phase') in (None, phase)]
     bound=KarmaAdapter().counted_slots(len(history),len(TIERS)-1)
     if bound['decision']!='ALLOW':return None
     owner=data.get('root_node')
     if phase=='CHILDREN':
         owner=next((i for i in data.get('children',[]) if machine.state(s,i)!='DONE'),None)
     if not owner:return None
+    history = [e for e in history if e['data']['resource_fallback'].get('owner') in (None, owner)]
     # Check remaining task/child allocations without reserving or refunding work.
     frames=machine.gates(s,owner,{'calls':1})
     if any(f['decision']!='ALLOW' for f in frames):return None

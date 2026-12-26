@@ -139,7 +139,8 @@ class ChildRepairTests(unittest.TestCase):
         stopped = self.reject(self.children())
         resumed = self.step(stopped, event='resume', tier='auto')
         flow.move(self.s, resumed['flow_id'], 'CHILDREN', 'RESOURCE_MODEL_FALLBACK',
-                  resource_fallback={'models': dict(MODELS), 'tier': 'low'})
+                  resource_fallback={'models': dict(MODELS), 'tier': 'low', 'phase': 'CHILDREN',
+                                     'owner': resumed['children'][0]['id']})
         resumed = flow.response(self.s, resumed['flow_id'])
         self.tier = 'low'
         reviewed = self.step(resumed, tier='auto')

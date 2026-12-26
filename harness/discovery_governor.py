@@ -195,7 +195,7 @@ def assess(frame):
         if search_version is not None and (type(search_version) is not int or search_version != 1):
             raise ValueError('Invalid observed search profile')
         status = result.get('status')
-        if not isinstance(status, str) or status not in ('ok', 'failed'):
+        if not isinstance(status, str) or status not in ('ok', 'failed', 'interrupted'):
             raise ValueError('Invalid repository observation status')
         request = _hash([binding, operation, target, query, line, cursor_identity,
                          read_profile, search_version, version_scope])
@@ -219,7 +219,7 @@ def assess(frame):
         previous_request = request if versions_complete else None
         if versions_complete:
             requests.add(request)
-        progress = False; complete = versions_complete
+        progress = False; complete = versions_complete and status != 'interrupted'
         excerpts = result.get('excerpts', [])
         if not isinstance(excerpts, list):
             raise ValueError('Invalid observed excerpts')
@@ -227,7 +227,7 @@ def assess(frame):
         complete = complete and len(excerpts) <= LIMITS['excerpts_per_step']
         if status == 'failed':
             counts['failed_operations'] += 1
-        else:
+        elif status == 'ok':
             for entry in excerpts[:LIMITS['excerpts_per_step']]:
                 if not isinstance(entry, dict):
                     raise ValueError('Invalid observed excerpt')

@@ -57,7 +57,7 @@ class ParentSectionRecoveryTests(unittest.TestCase):
                 if children:
                     done = self.until('DONE')
                 else:
-                    def no_fork(store, meta, workspace, prompt, conversation_id, parent_id=None):
+                    def no_fork(store, meta, workspace, prompt, conversation_id, parent_id=None, *, tier=None):
                         return machine.checked(store, parent_id), [], {'policy': 'fixture-no-child'}
                     with patch('orchestration_flow.plan', side_effect=no_fork):
                         done = self.until('DONE')

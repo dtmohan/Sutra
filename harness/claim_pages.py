@@ -178,7 +178,7 @@ def packet(source, draft, candidate_id, plan, index, all_claims, evidence, separ
         result['review_transport_version'] = 1
     if source.get('report_schema_version') == 2:
         result['evidence_choice_version'] = 2
-    if type(source.get('review_intent_version')) is int and source['review_intent_version'] == 1:
+    if type(source.get('review_intent_version')) is int and source['review_intent_version'] in (1, 2):
         result['evidence_set_version'] = 1
     if type(source.get('review_judgment_version')) is int and source['review_judgment_version'] == 1:
         result['review_judgment_version'] = 1

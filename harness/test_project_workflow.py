@@ -92,9 +92,37 @@ class ProjectWorkflowTests(unittest.TestCase):
         preview = bridge(self.storage, self.workspace, dict(args, op='native_preview'))
         self.assertEqual(preview['base_commit'], self.git('rev-parse', 'HEAD'))
         self.assertEqual(preview['test_target'], 'tests')
-        self.assertEqual([row['target'] for row in preview['changes']], sorted(self.sources))
+        self.assertEqual([row['target'] for row in preview['changes']], sorted(e['target'] for e in self.edits))
         self.assertFalse((self.storage / 'actions').exists())
         return action, dict(args, plan_digest=preview['plan_digest']), preview
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Project tests use the macOS sandbox')
+    def test_single_file_fix_within_two_file_grant(self):
+        self.edits = [{'target': 'prices.py', 'old': 'return 1', 'new': 'return 4'}]
+        action, args, preview = self.propose()
+        with patch('host_actions.require_resources', return_value={'admitted': True, 'decision': 'ALLOW'}):
+            with self.assertRaisesRegex(InvalidUpdate, 'changed after approval'):
+                bridge(self.storage, self.workspace, dict(args, op='native_execute', plan_digest='0'*64))
+            receipt = bridge(self.storage, self.workspace, dict(args, op='native_execute'))['action_receipt']
+        self.assertEqual(receipt['plan_digest'], preview['plan_digest'])
+        self.assertEqual(receipt['targets'], ['prices.py'])
+        self.assertEqual(receipt['result']['status'], 'process_exited_zero')
+        self.assertEqual((Path(receipt['result']['worktree']) / 'total.py').read_text(), self.sources['total.py'])
+        self.assertEqual(self.git('status', '--porcelain'), '')
+        self.assertEqual(machine.spent(self.ledger, action['execution_id'])['actions'], 1)
+
+    def test_subset_checks_reject_empty_repeated_and_ungranted_targets(self):
+        granted = list(self.sources)
+        constraints = dict(project_patch_allowed=True, allowed_paths=granted,
+                           network_allowed=False, dependencies_allowed=False)
+        node = {'kind': 'execution', 'permissions': dict(
+            project_write_paths=granted, read_paths=['.'], network_allowed=False, dependencies_allowed=False)}
+        for targets in ([], ['prices.py'] * 2, ['tests/test_total.py']):
+            with self.subTest(targets=targets):
+                with self.assertRaisesRegex(InvalidUpdate, 'distinct approved'):
+                    host_actions.project_changes(self.workspace, constraints, [{'target': t} for t in targets], {}, ['.'])
+                with self.assertRaisesRegex(InvalidUpdate, 'exceeds'):
+                    machine.scope_check(node, 'worktree_patch', targets)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'Project tests use the macOS sandbox')
     def test_plan_bound_multifile_execution_settles_once(self):

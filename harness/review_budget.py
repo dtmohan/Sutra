@@ -23,7 +23,7 @@ def usage(s,session):
      "SELECT c.cost_json, s.record_json FROM orchestration_charges c "
      "JOIN orchestration_nodes n ON n.id=c.node_id "
      "LEFT JOIN orchestration_settlements s ON s.charge_id=c.id "
-     "WHERE c.kind='browser' AND n.session=? AND json_extract(n.record_json,'$.binding.contract_hash')=?",
+     "WHERE c.kind IN ('browser','branch_check') AND n.session=? AND json_extract(n.record_json,'$.binding.contract_hash')=?",
      (session,digest)):
   cost=json.loads(settlement)['used'] if settlement else json.loads(raw)
   for key in ('operations','source_bytes','seconds'):used[key]+=cost[key]

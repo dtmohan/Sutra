@@ -961,6 +961,9 @@ def run(s,meta,workspace,root,nid,models,tier='auto',provider=None):
                    'orchestration_parent': n['parent_id']}
         signals = {'source_files': len(n['context']['versions']),
                    'selected_files': len(n['files']), 'unresolved_calls': 0}
+        contract = s.pinned(sid)
+        if report.requested(report.intent_packet(contract, request['prompt'])):
+            signals.update(review_intent='architecture', review_stage='partition_evidence')
         adapter = KarmaAdapter()
         route = adapter.route(request['prompt'], models, tier, signals)
         if real:
@@ -969,7 +972,7 @@ def run(s,meta,workspace,root,nid,models,tier='auto',provider=None):
             provider.keep_alive = 0
         if provider.model != route['model']:
             raise InvalidUpdate('Child provider differs from routed model')
-        p = {'contract': s.pinned(sid), 'branch': machine.packet(n), 'workspace': str(workspace),
+        p = {'contract': contract, 'branch': machine.packet(n), 'workspace': str(workspace),
              'request': request['prompt'], 'pages': [], 'child_evidence_version': CHILD_EVIDENCE_VERSION,
              'citation_policy_version': 2, 'evidence_line_version': 1}
         if CHILD_REPAIR_CONTROL_VERSION == 1:

@@ -58,8 +58,8 @@ def request_check(s,session,payload):
  if payload.get('phase') not in ('explore','report'):raise InvalidUpdate('Unknown architecture phase')
  if payload.get('evidence_discovery_version') == 4:
   from review_discovery import check_request as check_discovery
-  check_discovery(s,session,payload)
-  return
+  return check_discovery(s,session,payload)
+ if 'discovery_bridge' in payload or 'discovery_reply_result' in payload:raise InvalidUpdate('Discovery bridge requires its governed discovery profile')
  if payload['repository'].get('last_tool')!=repo.feedback(s,session):raise InvalidUpdate('Repository result changed during inference')
  budget=repo.usage(s,session)
  if payload['repository']['budget']!=budget:raise InvalidUpdate('Repository budget changed during inference')
@@ -81,7 +81,7 @@ def request_check(s,session,payload):
    raise InvalidUpdate('Architecture conversation context changed')
 
 def validate(s,session,payload,proposal):
- request_check(s,session,payload)
+ current_receipts=request_check(s,session,payload)
  from retained_context import requests as context_requests, validate_requests
  requested=context_requests(payload,proposal)
  if requested:validate_requests(s,session,payload,requested)
@@ -94,6 +94,9 @@ def validate(s,session,payload,proposal):
   if not f['quote'].strip() or f['quote'] not in supplied[f['page_id']]['text'] or not f['note'].strip():raise InvalidUpdate('Citation for '+supplied[f['page_id']]['path']+' must be an exact nonempty quote from its supplied evidence, with a note.')
   cited.add(f['page_id'])
  t=proposal['tool'];kind=t['kind']
+ if payload.get('discovery_bridge'):
+  from discovery_control import check_recovery_tool
+  check_recovery_tool(payload,t,current_receipts)
  if kind in ('read','search','list'):
   search_version=payload.get('discovery_search_version') if kind=='search' and payload.get('evidence_discovery_version')==4 else None
   if payload.get('evidence_discovery_version') == 4:

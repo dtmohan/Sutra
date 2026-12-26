@@ -5,6 +5,26 @@ import re
 from context_manager import InvalidUpdate
 from protocol import obj, arr
 
+_IMPLEMENTATION = re.compile(
+    r'\b(?:review|inspect|trace|examine|analy[sz]e|walk me through)\s+'
+    r'(?:(?:how|what|whether|why|what happens (?:in|inside|to))\s+)?'
+    r'(?:the|this|our|its)\s+(?:[\w-]+\s+){0,2}(?:server|client|app|service|worker|handler|'
+    r'function|method|parser|router|scheduler|adapter|engine|implementation|pipeline)\b', re.I)
+_BEHAVIOR = re.compile(r'\b(?:what (?:happens|.*?does)|when|whether|execution|behaviou?r|'
+                       r'how .+? (?:handles?|process(?:es)?|returns?|works?|runs?|uses?))\b', re.I)
+_CODE_BEHAVIOR = re.compile(r'\b(?:calls?|called|invok(?:e[sd]?|ed)|returns?|reus(?:e[sd]?|ed)|cache hits?)\b', re.I)
+_CODE_REFERENCE = re.compile(r'`[\w$.]+`|(?<![\w$.])[A-Za-z_$][\w$.]*\(|'
+                             r'\b(?:[a-z]+[A-Z][\w$]*|[a-z][a-z0-9]*_[\w]+)\b')
+
+
+def intent_packet(contract, request):
+    """Select the current presentation recipe from the user's own request."""
+    broad = re.search(r'\b(?:architecture|overview|entire (?:repository|project|codebase)|'
+                      r'(?:repository|project|codebase)[ -]wide)\b', request, re.I)
+    focused = not broad and (_IMPLEMENTATION.search(request) and _BEHAVIOR.search(request)
+                             or _CODE_REFERENCE.search(request) and _CODE_BEHAVIOR.search(request))
+    return {'contract': contract, 'request': request, 'review_intent_version': 2 if focused else 1}
+
 
 def brief(p):
     """Choose presentation from the caller's ask, not source or model notes.
@@ -16,18 +36,20 @@ def brief(p):
     old = bool(re.search(r'architectur|overview|strengths|shortcomings', text, re.I))
     if 'review_intent_version' not in p:
         return {'structured': old}
-    if type(p['review_intent_version']) is not int or p['review_intent_version'] != 1:
+    if type(p['review_intent_version']) is not int or p['review_intent_version'] not in (1, 2):
         raise InvalidUpdate('Unsupported review presentation intent')
     workspace = bool(re.search(r'\b(?:codebase|repositories|repository|repo|workspace|project|modules?|'
                                r'source\s+code|code\s+(?:logic|flow)|tools?\s+logic)\b', text, re.I))
     analysis = bool(re.search(r'\b(?:review|analy[sz]e|inspect|explain|understand|thoughts?|opinion|'
                               r'walk\s+(?:me\s+)?through|go\s+through)\b', text, re.I))
     diagram = bool(re.search(r'\b(?:diagrams?|flowcharts?|(?:control|request|data|call)[ -]+flow)\b', text, re.I))
-    structured = old or workspace and (analysis or diagram)
-    return {'structured': bool(structured), 'kind': 'architecture' if structured else 'answer',
+    focused = p['review_intent_version'] == 2 and intent_packet(p['contract'], p['request'])['review_intent_version'] == 2
+    structured = old or workspace and (analysis or diagram) or focused
+    return {'structured': bool(structured), 'kind': 'implementation' if focused else 'architecture' if structured else 'answer',
             'detail': 'detailed' if re.search(r'\bin\s+detail\b|\bdetailed\b|\bdeep\s+dive\b|\bintern\b', text, re.I) else 'standard',
             'diagram_requested': diagram,
-            'purpose': 'Explain how the supplied project works, with source-linked components, control flow, strengths and weaknesses.'
+            'purpose': 'Trace the requested behavior and its branch outcomes using the implementation and its callers.'
+                       if focused else 'Explain how the supplied project works, with source-linked components, control flow, strengths and weaknesses.'
                        if structured else 'Answer the specific question from supplied evidence.'}
 
 
@@ -158,10 +180,11 @@ def markdown(proposal):
         # the existence of an authenticated source address.
         locations = {}
         for entry in proposal['claim_evidence']:
-            line = entry['start_line']
-            uri = (Path(entry['workspace']) / entry['path']).as_uri() + ('#L' + str(line) if line else '')
-            label = prose(entry['path']) + (':' + str(line) if line else '')
-            locations[(entry['path'], line)] = '[' + label + '](' + uri + ')'
+            base = (Path(entry['workspace']) / entry['path']).as_uri()
+            for line in entry.get('return_lines') or [entry['start_line']]:
+                uri = base + ('#L' + str(line) if line else '')
+                label = prose(entry['path']) + (':' + str(line) if line else '')
+                locations[(entry['path'], line)] = '[' + label + '](' + uri + ')'
         lines += ['', '**Source evidence:** ' + ' · '.join(locations.values()), '',
                   'Full claim and evidence-ID mappings are in conversation details. Source links establish provenance; reviewer judgments remain unverified.']
     return '\n'.join(lines).strip()
