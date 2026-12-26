@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.61.8
+
+- Integrates the 0.61.5 review improvements. Sutra reads available model capacity at startup and can follow unanswered questions within the existing budget while reserving room for the report. Recommendations are checked against cited implementation evidence.
+- Integrates the 0.61.6 source navigation and branch checks. Focused reviews can start at a mapped caller and let the model choose a follow-up read. For a supported Python case or the matched Nadi TypeScript cache fixture, macOS users can approve an isolated check in chat. Declining continues the source review.
+- Tool-free conversations saved by 0.61.5, 0.61.6 and 0.61.7 can be restored in the same chat after verification. Workspace actions continue to require current authority.
+
 ## 0.61.7
 
 - On a healthy Mac, Sutra rechecks available memory once when the first capacity check suggests delaying a model load. Ollama also refreshes model residency before the second check. Loads that fit on the first reading proceed immediately.

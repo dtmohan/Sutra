@@ -18,6 +18,9 @@ LEGACY_POLICIES = {'2319f693bfd23c67bda96909572c6a5646d1a299497aa3ab9c23fc990721
                    'd71f0acf70b42a1d0cb1332c1413bfb85b90156d5820d590cdb19b41ea79ce04'}
 # Recomputed from the released VSIX policy manifests; never from an untrusted receipt.
 RELEASE_POLICIES = {
+    '0.61.7': '663ac1b8a5629c3c68d224a77efaa8b005b8057c46d12ddba3944168faa847a9',
+    '0.61.6': '4ce9a43703ff0e01c259e4d764a4d0a6cacff9a680e17d045a892b70a3072b6e',
+    '0.61.5': 'e38975712cca1fb52523adca84b72b1efbb602a526a753f3d198e273f46eadca',
     '0.61.4': 'fb422b66dae440a1914a9b91362d1af46ae2b6a38636ebdbfd52abb8550bf95f',
     '0.61.3': '8b64b3bbc26382576f70f605a055f78fdfa92373e90f1dc72d79af741002b91b',
     '0.61.2': '11abe9a4b00bbc6446b9c2962a0836424063dbd96f80669b857a0dd4371d5933',
