@@ -267,6 +267,125 @@ def _completed_target_reads(s, sid, owner, key, reason):
     return receipts, skipped
 
 
+def _return_key(key):
+    return sha(canonical(['parent-discovery-return-page-v1', key]))
+
+
+def _return_receipts(s, sid, owner, key):
+    plan = _target_plan(s, sid, _return_key(key))
+    if not plan:
+        return []
+    rows, _, _ = _target_progress(s, sid, owner, plan)
+    read = plan['reads'][0]
+    return [r for r in rows if r['result']['status'] == 'ok'
+            and r['result']['versions'].get(read['path']) == read['source_sha256']]
+
+
+def _missing_return_read(data, plan, accepted, receipts):
+    """One unambiguous, unread implementation used by the requested entry's return."""
+    from section_synthesis import _returned_call_use
+    if not plan or plan['version'] != SYMBOL_PLAN or not accepted or not receipts:
+        return None
+    seed = plan['reads'][0]
+    entry = [n['id'] for n in data['graph']['nodes'] if (n['path'], n['line'], n['name']) ==
+             (seed['path'], seed['declaration_line'], seed['symbol'])]
+    if len(entry) != 1:
+        return None
+    calls = {(c['line'], c.get('expression')) for c in data['graph']['calls'] if c['source'] == entry[0]}
+    known = {}
+    for record in receipts:
+        if record['operation']['kind'] == 'read' and record['result']['status'] == 'ok':
+            for page in record['result'].get('excerpts', ()):
+                if not page.get('column', 0):
+                    known.setdefault((page['path'], page['sha256']), []).append(
+                        (page['line'], page['line'] + len(page['text'].splitlines())))
+    ranks = {}
+    addresses = {canonical(a): a for _, packet, _ in accepted for a in packet.get('visible_call_targets', ())}
+    for address in addresses.values():
+        path, line, name = address['path'], address['line'], address['name']
+        if ((path, line) == (seed['path'], seed['declaration_line']) or address['caller_path'] != seed['path']
+                or (address['caller_line'], name) not in calls):
+            continue
+        digest = address.get('target_sha256') or data['versions'].get(path)
+        if (not digest or data['versions'].get(path, digest) != digest
+                or any(start <= line < end for start, end in known.get((path, digest), ()))):
+            continue
+        for page in receipts[0]['result'].get('excerpts', ()):
+            if (page['path'] != seed['path'] or page.get('column', 0) or
+                    not page['line'] <= address['caller_line'] < page['line'] + len(page['text'].splitlines())):
+                continue
+            uses = _returned_call_use(dict(page, start_line=page['line']), address)
+            if uses:
+                target = path, line, digest
+                ranks[target] = max(ranks.get(target, 0), uses)
+    if not ranks:
+        return None
+    best = max(ranks.values())
+    matches = [key for key, score in ranks.items() if score == best]
+    if len(matches) != 1:
+        return None
+    path, line, digest = matches[0]
+    return {'role': 'returned_dependency', 'path': path, 'line': line,
+            'source_sha256': digest, 'profile': seed['profile']}
+
+
+def _page_return(s, sid, p, data, root, real, owner, plan, accepted, receipts):
+    """Use the ordinary one-read grant at discovery close, after the reviewer's own reads."""
+    from review_budget import BudgetStop, decision
+    read = _missing_return_read(data, plan, accepted, receipts)
+    if not read:
+        return
+    key = _return_key(plan['key'])
+    existing = _target_plan(s, sid, key)
+    if existing:
+        if existing['reads'] != [read]:
+            raise InvalidUpdate('Saved return page differs from its checked source address')
+        if _target_progress(s, sid, owner, existing)[2] is None:
+            return
+    path = read['path']
+    if (path not in review_catalog(s, sid, p) or not repo.scoped(path, owner['permissions']['read_paths'])
+            or not repo.scoped(path, machine.permissions(s, sid)['read_paths'])
+            or repo.usage(s, sid)['decision'] != 'ALLOW'):
+        return
+    try:
+        size = repo.source_size(p['workspace'], path, allow_missing=True)
+    except InvalidUpdate:
+        return  # The mapped path can become unreadable or be replaced by a link.
+    if size is None or size > repo.settings(s, sid)['review_page_kib'] * 1024:
+        return
+    from section_synthesis import REPORT_CALL_FLOOR
+    cost = {'operations': 1, 'source_bytes': max(1, size), 'seconds': 20, 'calls': REPORT_CALL_FLOOR}
+    from discovery_control import validated_capacity_plan
+    envelope = accepted[-1][1].get('discovery_envelope')
+    if envelope and envelope.get('capacity_plan_anchor'):
+        holdback = validated_capacity_plan(s, sid, envelope)['holdback']
+        for dimension, amount in holdback.items():
+            if dimension != 'calls':
+                cost[dimension] = cost.get(dimension, 0) + amount
+        cost['calls'] = max(cost['calls'], holdback.get('calls', 0))
+    task = decision(s, sid, cost)
+    if any(frame['decision'] != 'ALLOW' for frame in machine.gates(s, owner['id'], cost) + ([task] if task else [])):
+        return
+    if not existing:
+        with s.db:
+            s._audit('PARENT_DISCOVERY_TARGETS', {'version': 5, 'session': sid, 'key': key,
+                     'owner': owner['id'], 'reads': [read]})
+    try:
+        repo.execute(s, sid, p['workspace'], root, 'read', target=path, line=read['line'],
+                     read_profile=read['profile'], request_id=_target_request_id(key, 0),
+                     resource_check=real, host_discovery=key)
+    except (BudgetStop, machine.OrchestrationStop, repo.SourceReadLimitExceeded):
+        return  # A concurrent reservation or source growth can consume the last available capacity.
+
+
+def _finish_focus(s, sid, p, key, accepted, receipts, reason, *, data, root, real):
+    if reason in ('evidence_complete', 'proposal_rejected'):
+        owner = machine.node(s, p['discovery_owner'])
+        _page_return(s, sid, p, data, root, real, owner, _target_plan(s, sid, key), accepted, receipts)
+        receipts = receipts + _return_receipts(s, sid, owner, key)
+    return _finish(s, sid, p, key, accepted, receipts, reason)
+
+
 def _advance_targets(s, sid, p, key, owner, data, root, real, accepted, model_receipts, *, questions=False):
     plan = _target_plan(s, sid, key)
     if plan is None:
@@ -1178,7 +1297,7 @@ def _question_read(packet, proposal, read_pages=None):
     return next(iter(candidates.values())) if len(candidates) == 1 else None
 
 
-def checkpoint_receipts(s, sid, p, *, include_questions=False):
+def checkpoint_receipts(s, sid, p, *, include_questions=False, include_call_targets=False):
     """Resolve the repository effects of the admitted, completed discovery chain."""
     checkpoint = p.get('evidence_discovery')
     if not checkpoint: return []
@@ -1186,7 +1305,7 @@ def checkpoint_receipts(s, sid, p, *, include_questions=False):
     records = history(s, sid, key)
     accepted = _accepted(s, sid, records)
     targeted, skipped = _completed_target_reads(s, sid, owner, key, checkpoint.get('stop_reason'))
-    receipts = targeted + _tool_receipts(s, sid, accepted)
+    receipts = targeted + _tool_receipts(s, sid, accepted) + _return_receipts(s, sid, owner, key)
     expected = _state(key, accepted, receipts, complete=checkpoint.get('complete'),
                       reason=checkpoint.get('stop_reason'), control=checkpoint.get('governor_stop'),
                       skipped_targets=skipped)
@@ -1216,6 +1335,16 @@ def checkpoint_receipts(s, sid, p, *, include_questions=False):
         receipts = [dict(record, question_read=question)
                     if (question := by_invocation.get(record['operation'].get('invocation_id'))) else record
                     for record in receipts]
+    if include_call_targets:
+        # An address is useful even when the model asked no separate question
+        # about the call. Both ends still need their own committed source read.
+        by_path = {}
+        for _, packet, _ in accepted:
+            for address in packet.get('visible_call_targets', ()):
+                by_path.setdefault(address['path'], {})[canonical(address)] = address
+        receipts = [dict(record, mapped_calls=list(by_path[record['operation']['target']].values()))
+                    if record['operation']['kind'] == 'read' and record['operation']['target'] in by_path
+                    else record for record in receipts]
     return receipts
 
 
@@ -1475,7 +1604,7 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
     if terminal:
         checkpoint = json.loads(terminal[0])['checkpoint']
         targeted_reads, skipped = _completed_target_reads(s, sid, owner, key, checkpoint['stop_reason'])
-        receipts = targeted_reads + receipts
+        receipts = targeted_reads + receipts + _return_receipts(s, sid, owner, key)
         if checkpoint != _state(key, accepted, receipts, complete=True, reason=checkpoint['stop_reason'],
                                 control=checkpoint.get('governor_stop'), skipped_targets=skipped):
             raise InvalidUpdate('Completed discovery history changed')
@@ -1517,8 +1646,8 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
     if exchange and exchange['status'] != 'inspected':
         return _finish_bridge(s, sid, p, key, records, accepted, receipts)
     if accepted and accepted[-1][2]['tool']['kind'] in ('report', 'clarify'):
-        return _finish(s, sid, p, key, accepted, receipts,
-                       'evidence_complete' if accepted[-1][2]['tool']['kind'] == 'report' else 'clarification')
+        reason = 'evidence_complete' if accepted[-1][2]['tool']['kind'] == 'report' else 'clarification'
+        return _finish_focus(s, sid, p, key, accepted, receipts, reason, data=data, root=root, real=real)
     questions = bool(plan and plan['version'] >= 5)
     if questions:
         from section_synthesis import REPORT_CALL_FLOOR
@@ -1534,7 +1663,7 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
     failed = [r for r in history(s, sid, key) if r[2]['status'] != 'accepted'
               and r[1].get('discovery_previous') == previous]
     if len(failed) >= 3:
-        return _finish(s, sid, p, key, accepted, receipts, 'proposal_rejected')
+        return _finish_focus(s, sid, p, key, accepted, receipts, 'proposal_rejected', data=data, root=root, real=real)
     remaining_ops = repo.usage(s, sid)
     if remaining_ops['decision'] != 'ALLOW': return _finish(s, sid, p, key, accepted, receipts, 'budget_boundary')
     names = review_catalog(s, sid, p)
@@ -1803,8 +1932,8 @@ def advance(s, sid, p, data, root, provider, real, *, writer_provider=None, targ
             finished = _finish_bridge(s, sid, p, key, records, accepted, receipts)
             finished.update(token_usage=usage, result=result)
             return finished
-        finished = _finish(s, sid, p, key, accepted, receipts,
-            'evidence_complete' if tool['kind'] == 'report' else 'clarification')
+        reason = 'evidence_complete' if tool['kind'] == 'report' else 'clarification'
+        finished = _finish_focus(s, sid, p, key, accepted, receipts, reason, data=data, root=root, real=real)
         finished.update(token_usage=usage, result=result); return finished
     except ContextBudgetExceeded:
         if not questions and p.get('discovery_selection_version') == 3: raise

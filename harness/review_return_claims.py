@@ -37,6 +37,14 @@ def _mentions(names, field):
     return lower in names or leaf in names or ('.' in lower and any(n.endswith('.' + lower) for n in names))
 
 
+def _direct_fields(fact, names):
+    direct = fact['direct']
+    fallback = fact['fallback']
+    siblings = {key for key, value in direct.items() if '.' in fallback and '.' in value
+                and value.rsplit('.', 1)[0] == fallback.rsplit('.', 1)[0]}
+    return {key: value for key, value in direct.items() if _mentions(names, key) or siblings == {key}}
+
+
 def _describe(fact, names):
     field, left, right = (fact[key] for key in ('field', 'preferred', 'fallback'))
     context = 'In the cited return'
@@ -47,20 +55,17 @@ def _describe(fact, names):
         context += ' inside `if (' + guards[0] + ')`'
     text = (f'{context}, `{field}` uses `{left}` unless that value is null or undefined. '
             f'In either of those cases it uses `{right}`.')
-    direct = fact.get('direct', {})
-    same_source = {key for key, value in direct.items() if '.' in right and '.' in value
-                   and value.rsplit('.', 1)[0] == right.rsplit('.', 1)[0]}
-    for key, value in direct.items():
-        if _mentions(names, key) or same_source == {key}:
-            text += f' The same return sets `{key}` directly from `{value}`.'
+    for key, value in _direct_fields(fact, names).items():
+        text += f' The same return sets `{key}` directly from `{value}`.'
     return text
 
 
 class ReturnClaimPublication:
     """Analyze each cited source at most once in this publication. All reads use delivered text."""
 
-    def __init__(self, evidence):
+    def __init__(self, evidence, *, scoped=True):
         self.evidence = evidence
+        self.scoped = scoped
         self.analysis = {}
 
     def project(self, text, source_ids, *, locations=None):
@@ -93,7 +98,7 @@ class ReturnClaimPublication:
             if not unit or '??' not in unit.get('text', ''):
                 continue
             if eid not in self.analysis:
-                self.analysis[eid] = return_field_analysis(unit)
+                self.analysis[eid] = return_field_analysis(unit, scoped=self.scoped)
             analysis = self.analysis[eid]
             for fact in analysis['facts']:
                 operands = {v.lower() for v in (fact['preferred'], fact['fallback']) if '.' in v}
@@ -102,6 +107,8 @@ class ReturnClaimPublication:
                        and (origins is None or origins & (operands | roots)) for words, origins in clauses):
                     facts[unit['path'], fact['line'], fact['field']] = fact
                     sites.setdefault(eid, set()).add(fact['line'])
+                    if self.scoped:
+                        sites[eid].update(fact['direct_lines'][key] for key in _direct_fields(fact, names))
             for field in analysis.get('unresolved', ()):
                 if _mentions(output_names, field):
                     uncertain.add(field)

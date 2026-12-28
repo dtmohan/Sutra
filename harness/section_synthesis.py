@@ -183,10 +183,18 @@ def _contrast_indexes(payload):
             if _row_question_links(row, links, payload['evidence'])]
 
 
+def _checks_standalone(payload):
+    claim = payload['claim']
+    return (payload.get('request_relevance_check') == 2 and claim.get('kind') != 'recommendation'
+            and len(claim['sentences']) > 1)
+
+
 def _prose_schema(role, payload, verdict):
     if role == 'section_reviewer':
         paragraph = payload['claim']
-        fields = {'verdicts': obj({str(i): verdict for i in range(len(paragraph['sentences']))})}
+        sentence_verdict = (dict(verdict, enum=[*verdict['enum'], 'supported_alone'])
+                            if _checks_standalone(payload) else verdict)
+        fields = {'verdicts': obj({str(i): sentence_verdict for i in range(len(paragraph['sentences']))})}
         contrast = _contrast_indexes(payload)
         if contrast:
             fields['inverse_verdicts'] = obj({i: verdict for i in contrast})
@@ -331,6 +339,11 @@ def messages(role, payload):
                      'Explain the consequence for the maintainer and a concrete way to verify it.')
             for key, item in view['outline'].items():
                 item['focus'] = focus[int(key)]
+            if payload['section_version'] >= 13 and '1' in view['outline']:
+                view['outline']['1']['focus'] = (
+                    'Use separate sentences for the call that runs, the work its implementation performs, '
+                    'and the values the caller returns. Cite each at its own site. Give any inference '
+                    'about unused work separately so the observations can be checked independently.')
         if payload.get('scoped_runtime_check'):
             view['scoped_runtime_check'] = payload['scoped_runtime_check']
             prompt += ' Use the host observation for the tested inputs. Use the cited source for the explanation.'
@@ -339,6 +352,8 @@ def messages(role, payload):
             prompt += (' For each relevant linked question, trace the caller and callee. Explain which work runs '
                        'and which result the caller returns on each evidenced branch, including computed values '
                        'the caller can discard. Cite both excerpts for that relationship. The question is a note.')
+        if role == 'section_writer' and payload.get('return_source_pairs'):
+            view['mapped_calls_for_inspection'] = payload['return_source_pairs']
         if role == 'section_writer' and 'reader_reply' in payload:
             view['reader_reply'] = payload['reader_reply']
             prompt += (' The reader’s reply is a lead. Use the source excerpts to answer the question, '
@@ -365,6 +380,11 @@ def messages(role, payload):
         if role == 'section_reviewer' and payload.get('request_relevance_check'):
             view['user_request'] = payload['request']
             prompt += REQUEST_RELEVANCE_FOCUS
+            if _checks_standalone(payload):
+                prompt += (' In verdicts, choose supported_alone when the sentence directly answers the '
+                           'request from its own citations and its subject, conditions and qualifications '
+                           'are clear in isolation. Choose supported when the surrounding paragraph supplies '
+                           'the context or relevance. Keep contradicted or insufficient for unsupported claims.')
         content = (json.dumps(view, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
                    if sectioned else canonical(view))
         return [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': content}]
@@ -411,8 +431,10 @@ def _inventory(s, sid, original, source, version):
         target_roles = checkpoint_target_roles(s, sid, source)
     seen = {}
     pages = {}
-    records = (checkpoint_receipts(s, sid, source, include_questions=True) if version >= 12
-               else checkpoint_receipts(s, sid, source))
+    options = {'include_questions': True} if version >= 12 else {}
+    if version >= 14:
+        options['include_call_targets'] = True
+    records = checkpoint_receipts(s, sid, source, **options)
     exchange = source.get('discovery_coverage', {}).get('bridge_exchange', {}) if version >= 12 else {}
     for ordinal, record in enumerate(records):
         op, result = record['operation'], record['result']
@@ -446,6 +468,16 @@ def _inventory(s, sid, original, source, version):
                             'caller': pages[info['caller_page']], 'callee': eid}
                     evidence[eid].setdefault('question_reads', []).append((ordinal, link))
                 pages[unit['id']] = eid
+            if version >= 14 and unit.get('column', 0) == 0:
+                for address in record.get('mapped_calls', ()):
+                    if (start <= address['line'] <= evidence[eid]['end_line']
+                            and address.get('target_sha256', unit['sha256']) == unit['sha256']):
+                        declaration = text.splitlines()[address['line'] - start]
+                        if not re.search(r'(?<![\w$])' + re.escape(address['name']) + r'\s*[(=:]', declaration):
+                            continue
+                        calls = evidence[eid].setdefault('mapped_calls', [])
+                        if address not in calls:
+                            calls.append(address)
     return evidence
 
 
@@ -470,6 +502,107 @@ def _with_question_pairs(ranked, links, *, flow=False):
         link = next((row for row in links if eid in (row['caller'], row['callee'])), None)
         keep((link['caller'], link['callee']) if link else (eid,))
     return selected
+
+
+def _implementation_assessment(evidence, flow, links, request):
+    """Give the maintainer the same execution path the report was asked to explain."""
+    paired = {eid for link in links if link['caller'] in flow and link['callee'] in flow
+              for eid in (link['caller'], link['callee'])}
+    if paired:
+        return [eid for eid in flow if eid in paired]
+    scoped = {eid: evidence[eid] for eid in flow}
+    boundary = _observable_boundary(scoped, request, include_returns=True)
+    return list(dict.fromkeys([*boundary, *flow]))
+
+
+def _returned_call_use(unit, address):
+    """Ranking hint only: a mapped call directly returned, or assigned and used in a return."""
+    from review_identifiers import code_without_comments
+    offset = address['caller_line'] - unit['start_line']
+    lines = unit['text'].splitlines()[offset:]
+    if not lines:
+        return 0
+    call = re.escape(address['name']) + r'\s*\('
+    direct = r'\breturn\s+(?:await\s+)?' + call
+    if re.search(direct, lines[0]):
+        return 1
+    assignment = re.search(r'(?<![\w.$])([\w$]+)\s*=\s*(?:await\s+)?' + call, lines[0])
+    if not assignment:
+        return 0
+    receiver = re.compile(r'(?<![\w$])' + re.escape(assignment[1]) + r'(?![\w$])')
+    code = code_without_comments(dict(unit, text='\n'.join(lines))).splitlines()
+    for i, line in enumerate(code):
+        if i and (_DECL_NAME.match(line) or re.search(receiver.pattern + r'\s*=(?!=)', line)):
+            break
+        returned = re.search(r'\breturn\s+(.+)', line)
+        if returned:
+            body = returned[1]
+            for nxt in code[i+1:]:
+                if sum(body.count(op) - body.count(cl) for op, cl in ('{}', '()', '[]')) <= 0:
+                    break
+                body += '\n' + nxt
+            uses = len(receiver.findall(body.split(';', 1)[0]))
+            if uses:
+                return uses
+    return 0
+
+
+def _return_sources(evidence, flow, *, request=None):
+    """Bind navigation hints to actual call-site and declaration excerpts already in the review."""
+    from review_context import EvidenceFocus
+
+    # v14 considered only four excerpts by the time it looked for the
+    # caller, even when the requested implementation had already been read.
+    callers = {}
+    focus = EvidenceFocus(request) if request is not None else None
+    order = {eid: index for index, eid in enumerate(flow)}
+    for eid in evidence if focus is not None else flow:
+        unit = evidence[eid]
+        if not unit.get('start_line') or not unit.get('end_line'):
+            continue
+        scope = ()
+        if focus is not None:
+            selected = unit.get('target_role') == 'requested_implementation'
+            match = focus.strength(unit['text'])
+            if eid not in order and (unit.get('kind') != 'discovery_read' or not (selected or match)):
+                continue
+            scope = (not selected, -match)
+        callers.setdefault(unit['path'], []).append((eid, scope, order.get(eid, len(flow))))
+    candidates = {}
+    for callee, impl in evidence.items():
+        for site in impl.get('mapped_calls', ()):
+            for caller, scope, position in callers.get(site['caller_path'], ()):
+                use = evidence[caller]
+                if caller == callee or not use['start_line'] <= site['caller_line'] <= use['end_line']:
+                    continue
+                strength = _returned_call_use(use, site)
+                if strength:
+                    key = site['path'], site['line'], site['name'], site['caller_path'], site['caller_line']
+                    rank = (*scope, -strength, position, site['line'] - impl['start_line'], callee, caller)
+                    if key not in candidates or rank < candidates[key]:
+                        candidates[key] = rank
+    return [{'caller': rank[-1], 'callee': rank[-2], 'symbol': key[2], 'call_line': key[-1]}
+            for key, rank in sorted(candidates.items(), key=lambda item: item[1])]
+
+
+def _with_return_sources(flow, links, returns, *, primary=False):
+    chosen = []
+    def add(ids):
+        group = list(dict.fromkeys(eid for eid in ids if eid not in chosen))
+        if len(chosen) + len(group) <= 4:
+            chosen.extend(group)
+    if primary and returns:
+        add((returns[0]['caller'], returns[0]['callee']))
+    for pair in links:
+        if pair['caller'] in flow and pair['callee'] in flow:
+            add((pair['caller'], pair['callee']))
+            break
+    for pair in returns:
+        add((pair['caller'], pair['callee']))
+    for eid in flow:
+        pair = next((p for p in links if eid in (p['caller'], p['callee'])), None)
+        add((pair['caller'], pair['callee']) if pair else (eid,))
+    return chosen
 
 
 _BODY_LINE = re.compile(
@@ -762,12 +895,23 @@ def _prose_plan(s, sid, source, model, *, draft_mode=None, version=SHARED_PROSE_
     sections = [_rank_prose(evidence, i, source['request'], version=version, modules=modules)
                 for i in range(len(OUTLINE))]
     plan = {'version': version, 'source_hash': source_hash, 'sections': sections}
+    if version >= 12 and (links := _question_links(evidence)):
+        plan['question_links'] = links
     if check_request and version >= 12 and source.get('review_intent_version') == 2:
         from review_report import brief
         if brief(source)['kind'] == 'implementation':
-            plan['request_relevance_check'] = 1
-    if version >= 12 and (links := _question_links(evidence)):
-        plan['question_links'] = links
+            plan['request_relevance_check'] = 2 if check_request == 2 and version >= 15 else 1
+            if version >= 13:
+                pairs = plan.get('question_links', [])
+                if version >= 14 and (returns := _return_sources(
+                        evidence, sections[1], request=source['request'] if version >= 15 else None)):
+                    sections[1] = _with_return_sources(sections[1], pairs, returns, primary=version >= 15)
+                    kept = [r for r in returns if r['caller'] in sections[1] and r['callee'] in sections[1]]
+                    if kept:
+                        plan['return_source_pairs'] = kept
+                        pairs = [*pairs, *kept]
+                sections[ASSESSMENT_INDEX] = _implementation_assessment(
+                    evidence, sections[1], pairs, source['request'])
     if version == PROSE_VERSION:
         plan['model'] = model
     else:
@@ -777,7 +921,7 @@ def _prose_plan(s, sid, source, model, *, draft_mode=None, version=SHARED_PROSE_
 
 def make_prose_plan(s, sid, source, model, *, draft_mode=None):
     """Plan one coherent draft from the current source receipts without a paid writer failure."""
-    return _prose_plan(s, sid, source, model, draft_mode=draft_mode, check_request=True)[0]
+    return _prose_plan(s, sid, source, model, draft_mode=draft_mode, check_request=2)[0]
 
 
 def validate_plan(s, sid, plan, *, source=None):
@@ -791,10 +935,10 @@ def validate_plan(s, sid, plan, *, source=None):
             if plan.get('draft_mode') not in ('full', 'sectioned'):
                 raise InvalidUpdate('Unsupported saved report draft mode')
             check_request = plan.get('request_relevance_check')
-            if 'request_relevance_check' in plan and (type(check_request) is not int or check_request != 1):
+            if 'request_relevance_check' in plan and (type(check_request) is not int or check_request not in (1, 2)):
                 raise InvalidUpdate('Unsupported saved request relevance profile')
             expected, evidence = _prose_plan(s, sid, source, plan.get('origin_model'), draft_mode=plan['draft_mode'],
-                                             version=version, check_request=check_request == 1)
+                                             version=version, check_request=check_request)
         else:
             expected, evidence = _prose_plan(s, sid, source, plan['model'])
     else:
@@ -1015,7 +1159,7 @@ def _publication(s, sid, entries, index, source, evidence, plan):
     claims = _draft_items(draft, index, plan)
     from review_report import prose
     from review_return_claims import ReturnClaimPublication
-    projector = ReturnClaimPublication(evidence)
+    projector = ReturnClaimPublication(evidence, scoped=plan['version'] >= 13)
     source_checks = []
 
     def checked_rows(sentences, recommendation, approval):
@@ -1055,6 +1199,7 @@ def _publication(s, sid, entries, index, source, evidence, plan):
     approved_actions = []
     cited_paths = set()
     held_sentences = 0
+    partial_paragraphs = 0
     off_topic = 0
     disputed_sources = {}
     latest = draft[:2]
@@ -1084,22 +1229,31 @@ def _publication(s, sid, entries, index, source, evidence, plan):
             recommendation = paragraph.get('kind') == 'recommendation'
             sentences = paragraph['sentences']
             contrast = _contrast_indexes(packet)
+            independent = _checks_standalone(packet)
+            supported = ('supported', 'supported_alone') if independent else ('supported',)
+            inverse = approval[2].get('inverse_verdicts', {})
             if contrast:
-                inverse = approval[2].get('inverse_verdicts', {})
-                kept = [row for n, row in enumerate(sentences) if verdicts[str(n)] == 'supported'
-                        and (str(n) not in contrast or inverse.get(str(n)) == 'contradicted')]
                 for i in contrast:
-                    if verdicts[i] == 'supported' and inverse.get(i) != 'contradicted':
+                    if verdicts[i] in supported and inverse.get(i) != 'contradicted':
                         held_sentences += 1
                         for link in _row_question_links(sentences[int(i)], packet['question_links'], evidence):
                             disputed_sources.update(dict.fromkeys((link['caller'], link['callee'])))
-                sentences = kept
-                if not sentences:
-                    continue
-            elif (not all(verdict == 'supported' for verdict in verdicts.values())
-                    or recommendation and approval[2]['recommendation'] != 'supported'
+            if (recommendation and approval[2]['recommendation'] != 'supported'
                     or recommendation and plan['version'] >= 8 and approval[2]['observable_result'] != 'supported'):
                 continue
+            passed = [i for i, row in enumerate(sentences) if verdicts[str(i)] in supported
+                      and (str(i) not in contrast or inverse.get(str(i)) == 'contradicted')]
+            if len(passed) != len(sentences):
+                if independent:
+                    # A contextual verdict remains true in the original paragraph only.
+                    passed = [i for i in passed if verdicts[str(i)] == 'supported_alone']
+                    if passed:
+                        partial_paragraphs += 1
+                elif not contrast:
+                    continue
+                sentences = [sentences[i] for i in passed]
+                if not sentences:
+                    continue
             links = packet.get('question_links', ())
             ids = dict.fromkeys(eid for row in sentences for eid in _linked_sources(row, links, evidence))
             checked, locations, recommendation = checked_rows(sentences, recommendation, approval)
@@ -1135,6 +1289,7 @@ def _publication(s, sid, entries, index, source, evidence, plan):
     return {'invocation_id': invocation_id, 'receipt_id': receipt_id, 'markdown': text,
             'omitted': len(claims) - len(lines), 'recommendations': recommendations, 'cited_paths': cited_paths,
             'approved_actions': approved_actions, **({'source_checks': source_checks} if source_checks else {}),
+            **({'partial_paragraphs': partial_paragraphs} if partial_paragraphs else {}),
             **({'off_topic': off_topic} if off_topic else {}),
             **({'inconclusive_sentences': held_sentences,
                 'disputed_sources': list(disputed_sources)} if held_sentences else {})}
@@ -1161,19 +1316,19 @@ def _fit_section_sources(packet):
         evidence = {eid: units[eid] for eid in ids}
         selected = dict(packet, section_sources=[ids if i == index else group for i, group in enumerate(sections)],
                         evidence=evidence, source_paths=sorted({unit['path'] for unit in evidence.values()}))
-        if packet.get('question_links'):
-            selected.pop('question_links')
-            kept = [link for link in packet['question_links']
-                    if link['caller'] in evidence and link['callee'] in evidence]
-            if kept:
-                selected['question_links'] = kept
+        for key in ('question_links', 'return_source_pairs'):
+            if key in packet:
+                selected.pop(key)
+                kept = [link for link in packet[key] if link['caller'] in evidence and link['callee'] in evidence]
+                if kept:
+                    selected[key] = kept
         return selected
 
     if packet['section_version'] >= 6:
         # A pair may share an endpoint with another pair. Fit each connected
         # group together so budget pressure never turns it into a one-sided read.
         groups = [[eid] for eid in sections[index]]
-        for link in packet.get('question_links', ()):
+        for link in (*packet.get('question_links', ()), *packet.get('return_source_pairs', ())):
             related = [i for i, group in enumerate(groups)
                        if link['caller'] in group or link['callee'] in group]
             if len(related) == 2:
@@ -1248,6 +1403,10 @@ def _packet(source, evidence, plan, index, role, attempt, budget, draft=None, *,
                      if link['caller'] in units and link['callee'] in units]
             if links:
                 packet['question_links'] = links
+        pairs = [pair for pair in plan.get('return_source_pairs', ())
+                 if pair['caller'] in units and pair['callee'] in units]
+        if pairs:
+            packet['return_source_pairs'] = pairs
         if plan['version'] >= 6:
             # Retrieval hints go only to the writer. The reviewer judges each
             # factual sentence against the unchanged text of its cited spans.
@@ -1257,7 +1416,7 @@ def _packet(source, evidence, plan, index, role, attempt, budget, draft=None, *,
     if claim is not None:
         packet.update(draft=draft[0], claim_index=claim_index, claim=claim)
         if plan.get('request_relevance_check') and role == 'section_reviewer':
-            packet['request_relevance_check'] = 1
+            packet['request_relevance_check'] = plan['request_relevance_check']
         if links:
             packet['question_links'] = links
     elif draft:
@@ -1337,6 +1496,10 @@ def _bound_packet(actual, source, evidence, plan, index, role, attempt, draft, c
 def _assessment_plan(plan, evidence, request):
     """Bind one supplemental writer/reviewer pair to the original report and its evidence."""
     followup = dict(plan, draft_mode='sectioned', assessment_followup=True, original_plan=sha(canonical(plan)))
+    if plan['version'] >= 13 and plan.get('request_relevance_check'):
+        # These sources already cover the requested execution path. Generic
+        # boundary ranking here could replace it with an unrelated branch.
+        return followup
     if plan['version'] >= 9:
         selected = _observable_boundary(evidence, request, include_returns=True) or plan['sections'][ASSESSMENT_INDEX][:1]
         if plan.get('question_links'):
@@ -1440,12 +1603,55 @@ def validate(s, sid, role, payload, proposal):
 
 def _merge_omissions(kept, other):
     kept['omitted'] += other['omitted']
-    for key in ('off_topic', 'inconclusive_sentences'):
+    for key in ('off_topic', 'inconclusive_sentences', 'partial_paragraphs'):
         if other.get(key):
             kept[key] = kept.get(key, 0) + other[key]
     if other.get('disputed_sources'):
         kept['disputed_sources'] = list(dict.fromkeys(
             other['disputed_sources'] + kept.get('disputed_sources', [])))
+
+
+def _recovery_sources(s, sid, stages, evidence):
+    """Expose only authorized locations in the actual accepted writer deliveries."""
+    from native_access import read_scope
+    from repository_tools import normalized, scoped
+    roots = None
+    locations = []
+    seen = set()
+    for entries in stages:
+        for (_, role, _), attempts in entries.items():
+            if role != 'section_writer':
+                continue
+            for iid, _, status in attempts:
+                if status != 'accepted':
+                    continue
+                # _stage_rows verified this delivery's hash, receipt and flow owner.
+                raw, owner = s.db.execute(
+                    "SELECT d.payload_json,json_extract(i.record_json,'$.orchestration.node_id') "
+                    "FROM deliveries d JOIN invocations i ON i.delivery_id=d.id WHERE i.id=? AND i.session=?",
+                    (iid, sid)).fetchone()
+                packet = json.loads(raw)
+                if roots is None:
+                    roots = read_scope(s, sid)
+                grant = machine.node(s, owner)['permissions']['read_paths']
+                for eid, supplied in packet['evidence'].items():
+                    current = evidence.get(eid)
+                    if not current or any(supplied[k] != current.get(k) for k in ('path', 'start_line', 'text')):
+                        continue
+                    path, line = supplied['path'], supplied['start_line']
+                    if (path in seen or type(line) is not int or line < 1
+                            or not supplied['text'].strip()):
+                        continue
+                    try:
+                        normalized(path)
+                    except InvalidUpdate:
+                        continue
+                    if scoped(path, roots) and scoped(path, grant):
+                        seen.add(path)
+                        locations.append({'path': path, 'line': line})
+                        if len(locations) == 3:
+                            return locations
+    return locations
 
 
 def step(s, sid, fid, root, plan, provider=None, *, source=None, model=None):
@@ -1462,10 +1668,12 @@ def step(s, sid, fid, root, plan, provider=None, *, source=None, model=None):
         completed.append(part)
     sections = [_published_section(part) for part in completed if part['markdown']]
     followup_note = verification = None
+    writer_stages = [entries]
     if (len(completed) == len(OUTLINE) and plan['version'] >= 8
             and not completed[ASSESSMENT_INDEX].get('recommendations')):
         followup = _assessment_plan(plan, evidence, source['request'])
         rows = _stage_rows(s, sid, fid, followup)
+        writer_stages.append(rows)
         extra = _publication(s, sid, rows, ASSESSMENT_INDEX, source, evidence, followup)
         if extra and extra.get('recommendations'):
             previous = completed[ASSESSMENT_INDEX]
@@ -1529,6 +1737,11 @@ def step(s, sid, fid, root, plan, provider=None, *, source=None, model=None):
                 closing += ' Withheld one draft paragraph that lacked complete prose or did not pass source checks.'
             elif omitted:
                 closing += f' Withheld {omitted} of the draft paragraphs that lacked complete prose or did not pass source checks.'
+            partial = sum(part.get('partial_paragraphs', 0) for part in completed)
+            if partial:
+                noun = 'paragraph' if partial == 1 else 'paragraphs'
+                closing += (f' Published {partial} {noun} in part, keeping only findings the reviewer judged '
+                            'supported and relevant on their own.')
             if off_topic:
                 noun = 'paragraph' if off_topic == 1 else 'paragraphs'
                 closing += f' Withheld {off_topic} {noun} because the review did not connect that evidence to the requested behavior.'
@@ -1568,7 +1781,14 @@ def step(s, sid, fid, root, plan, provider=None, *, source=None, model=None):
         if verification:
             closing += '\n\n' + verification['markdown']
         merged = '\n\n'.join([*(row['markdown'] for row in sections), closing])
+        recovery = None
+        if not sections and plan['version'] in PROSE_VERSIONS:
+            recovery = {'authority': 'host_section_review', 'invocation_id': result['invocation_id'],
+                        'planned_sections': len(OUTLINE), 'off_topic_paragraphs': off_topic,
+                        'unsupported_paragraphs': omitted, 'inconclusive_sentences': inconclusive,
+                        'sources': _recovery_sources(s, sid, writer_stages, evidence)}
         return {'result': result, 'report_sections': sections, 'report_markdown': merged,
+                **({'section_recovery': recovery} if recovery else {}),
                 **({'suggested_verification': verification} if verification else {}),
                 'report_completion_markdown': closing}
     return _advance_stage(s, sid, fid, root, plan, provider, source, evidence,

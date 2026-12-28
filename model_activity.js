@@ -6,12 +6,114 @@ const generationProgress=require('./media/generation_progress');
 const MAX_BYTES=retention.reasoning_bytes,MAX_AGE=retention.max_age_seconds*1000;
 const KINDS=new Set(['start','control','thinking','progress','finish']);
 function callLabel(role){
-  return {
-    review_reader:'Architecture evidence selection',report_reviewer:'Architecture claim review',
+  const labels={
+    architect:'Architecture review',review_reader:'Evidence selection',report_reviewer:'Claim check',
+    section_writer:'Report draft',section_reviewer:'Claim check',
     subagent:'Child review',chat_reviewer:'Workspace review',conversation:'Conversation / routing',
     document_extract:'Document evidence extraction',document_synthesis:'Document synthesis',
     document_verdict_reviewer:'Document verdict review',
-  }[role]||'Model call';
+  };
+  return Object.hasOwn(labels,role)?labels[role]:'Model call';
+}
+// This projection is independent of the reasoning stream. Source anchors come
+// from the host's catalog. Counts and enum values describe a single settled call.
+function publicOutcome(value,status){
+  if(value?.version!==1||typeof value.kind!=='string')return null;
+  const result={version:1,kind:value.kind};
+  const count=n=>Number.isSafeInteger(n)&&n>=0&&n<=1000000;
+  if(status==='withheld'){
+    if(value.kind!=='call_withheld'||!['output_limit','timeout','resource_wait','invalid_response','provider_error','not_admitted'].includes(value.reason))return null;
+    return {...result,reason:value.reason};
+  }
+  if(status!=='accepted')return null;
+  switch(value.kind){
+    case 'tool_requested':
+      if(!['read','search','list'].includes(value.tool))return null;
+      result.tool=value.tool;
+      break;
+    case 'source_reads_selected':
+      if(!count(value.reads)||value.reads>4)return null;
+      result.reads=value.reads;
+      break;
+    case 'route_selected':
+      if(!['conversation','workspace','document'].includes(value.route))return null;
+      return {...result,route:value.route};
+    case 'draft_prepared':
+      if(count(value.paragraphs))result.paragraphs=value.paragraphs;
+      else if(count(value.claims))result.claims=value.claims;
+      else return null;
+      break;
+    case 'claims_checked':
+      for(const name of ['supported','contradicted','insufficient']){
+        if(!count(value[name]))return null;
+        result[name]=value[name];
+      }
+      if(['directly_answers','off_topic'].includes(value.relevance))result.relevance=value.relevance;
+      break;
+    case 'child_checkpoint':
+    case 'child_report':
+      if(!count(value.citations))return null;
+      result.citations=value.citations;
+      break;
+    case 'report_prepared':
+    case 'clarification_requested':
+    case 'call_completed':
+      return result;
+    default:return null;
+  }
+  const p=value.path;
+  if(typeof p==='string'&&p.length<=240&&/^[\p{L}\p{N} /._-]+$/u.test(p)&&
+      p.split('/').every(part=>part&&part!=='.'&&part!=='..')){
+    result.path=p;
+    if(Number.isSafeInteger(value.line)&&value.line>0&&value.line<=2147483647)result.line=value.line;
+  }
+  return result;
+}
+function counted(n,singular,plural=singular+'s'){return n+' '+(n===1?singular:plural);}
+function outcomeMessage(outcome,call,event){
+  if(!outcome){
+    if(!call.received)return '';
+    if(event.status==='interrupted')return 'The call was interrupted before a result was recorded.';
+    if(event.status==='withheld')return 'The result was withheld. No reason was recorded for this call.';
+    return 'The call finished without a recorded outcome description.';
+  }
+  const anchor=outcome.path?' `'+outcome.path+(outcome.line?':'+outcome.line:'')+'`':'';
+  const reference=anchor?' Cited source excerpt'+anchor+'.':'';
+  switch(outcome.kind){
+    case 'tool_requested':
+      if(outcome.tool==='read')return anchor?'Requested a read of'+anchor+'.':'Requested a source read.';
+      if(outcome.tool==='list')return 'Requested a file listing'+(anchor?' for'+anchor:'')+'.';
+      return 'Requested a source search'+(anchor?' in'+anchor:'')+'.';
+    case 'source_reads_selected':
+      if(!outcome.reads)return 'Selected no further source reads.';
+      return 'Requested '+counted(outcome.reads,'source read')+(anchor?', starting at'+anchor:'')+'.';
+    case 'child_checkpoint':
+    case 'child_report':
+      return 'Returned a '+(outcome.kind==='child_checkpoint'?'checkpoint':'child report')+' with '+counted(outcome.citations,'source citation')+'.'+reference;
+    case 'draft_prepared':
+      return 'Drafted '+(outcome.paragraphs!==undefined?counted(outcome.paragraphs,'paragraph'):counted(outcome.claims,'claim'))+' for checking.'+reference;
+    case 'claims_checked':{
+      const total=outcome.supported+outcome.contradicted+outcome.insufficient;
+      const findings=[[outcome.supported,'supported'],[outcome.contradicted,'contradicted by the evidence'],
+        [outcome.insufficient,'with insufficient evidence']].filter(([n])=>n).map(([n,label])=>n+' '+label);
+      const checked=total?'Reviewed '+counted(total,'claim')+' ('+findings.join(', ')+').':'Returned no claim verdicts.';
+      return checked+(outcome.relevance==='off_topic'?' The reviewer marked the passage off topic.':'')+reference;
+    }
+    case 'route_selected':
+      if(outcome.route==='conversation'&&!call.received)return '';
+      return 'Selected the '+outcome.route+' workflow.';
+    case 'report_prepared':return 'Returned a report for the host to check.';
+    case 'clarification_requested':return 'Requested clarification before continuing.';
+    case 'call_withheld':return {
+      output_limit:'The host withheld this result because the call reached its output limit.',
+      timeout:'The call timed out before an answer was accepted.',
+      resource_wait:'The call paused for resources.',
+      invalid_response:'The response did not pass validation for this call.',
+      provider_error:'The provider reported an error before a result was accepted.',
+      not_admitted:'The host withheld the result of this call.',
+    }[outcome.reason];
+    default:return call.role==='conversation'&&!call.received?'':'Returned a response. No further outcome details were recorded.';
+  }
 }
 function controlMetadata(value){
   if(!value||typeof value!=='object')return {};
@@ -29,7 +131,7 @@ function controlLabel(requested,metadata={}){
 }
 // A call starting (or finishing) does not establish that it emitted reasoning.
 // Keep metadata out of VS Code's thinking UI until actual reasoning arrives.
-function chatActivity(vscode,progress,activityLink){
+function chatActivity(vscode,progress,activityLink,showOutcome){
   const calls=new Map();
   return e=>{
     if(e.kind==='start'){
@@ -37,6 +139,11 @@ function chatActivity(vscode,progress,activityLink){
       calls.set(e.id,{...e,opened:false,done:false,progressReported:false,progressSeq:e.seq===1?1:null});
       return;
     }
+    const outcome=e.kind==='finish'?publicOutcome(e.outcome,e.status):null;
+    // A coordinator replay can retain a decoded finish after its start has
+    // aged out. It carries the role bound by the decoder at call start.
+    if(!calls.has(e.id)&&outcome&&typeof e.role==='string'&&typeof e.id==='string')
+      calls.set(e.id,{role:e.role,opened:false,done:false,progressSeq:null});
     const c=calls.get(e.id);if(!c||c.done)return;
     const progressSequence=c.progressSeq!==null&&Number.isSafeInteger(e.seq)&&e.seq>c.progressSeq;
     if(e.kind==='progress'){
@@ -82,6 +189,17 @@ function chatActivity(vscode,progress,activityLink){
         ' input / '+(e.usage?.output_tokens??'?')+' output tokens (reasoning included).'+shortened+'\n',e.id));
       progress.report(new vscode.LanguageModelThinkingPart('',e.id,{vscode_reasoning_done:true}));
     }
+    const summary=outcomeMessage(outcome,c,e);
+    if(summary&&typeof vscode.LanguageModelTextPart==='function'){
+      let markdown='**'+callLabel(c.role)+'** · '+summary+'\n\n';
+      try{
+        const marker=showOutcome?.(e.id,markdown);
+        if(marker===false)return;
+        if(typeof marker==='string'&&/^[0-9a-f]{24}$/.test(marker))
+          markdown=markdown.trimEnd()+' <!-- sutra-step:'+marker+' -->\n\n';
+      }catch{/* Missing history should leave a new outcome visible. */}
+      try{progress.report(new vscode.LanguageModelTextPart(markdown));}catch{/* Presentation cannot change the result. */}
+    }
   };
 }
 // Only the private bridge transport uses this decoder. Events never become tools,
@@ -122,6 +240,7 @@ function decoder(onEvent,onStderr){
       state.done=true;event.status=e.status==='accepted'?'accepted':'withheld';event.display_truncated=!!e.display_truncated;
       event.thinking_chars=Number.isSafeInteger(e.thinking_chars)&&e.thinking_chars>=0?e.thinking_chars:null;
       event.usage={};for(const k of ['input_tokens','output_tokens'])event.usage[k]=Number.isSafeInteger(e.usage?.[k])&&e.usage[k]>=0?e.usage[k]:null;
+      const outcome=publicOutcome(e.outcome,event.status);if(outcome)event.outcome=outcome;
       const value=generationProgress.normalize(e.generation_progress);if(value)event.generation_progress=value;
       active.delete(e.id);remember(e.id);
     }

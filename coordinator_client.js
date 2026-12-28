@@ -195,17 +195,20 @@ class CoordinatorClient {
       const status=await rpc(endpoint,'status',{id,chat_key:chatKey});
       firstState ??= status.state;
       if(status.response_evicted)throw error('This result was already acknowledged. Its saved workflow and ledger remain available.','COORDINATOR_RESULT_RETIRED');
-      const replay=await rpc(endpoint,'events',{id,chat_key:chatKey,after:cursor});
-      if(replay.dropped_before>cursor) {
-        for(const event of replay.active_calls||[])try{onActivity(event);}catch{}
-        for(const event of replay.report_sections||[])try{onActivity(event);}catch{}
-        cursor=replay.dropped_before;
-      }
+      const replay=await rpc(endpoint,'events',{id,chat_key:chatKey,after:cursor,ordered:true});
+      // Eviction is selective. Ordered, retained rows on either side of a
+      // diagnostic gap still describe real calls and published sections.
       for(const row of replay.events||[]) {
         if(row.seq<=cursor)continue;
         cursor=row.seq;
+        if(row.seq<=replay.dropped_before&&!['start','control','finish','report_section'].includes(row.event.kind))continue;
         try{onActivity(row.event);}catch{/* Presentation cannot change execution. */}
       }
+      // Only the server knows whether another ordered page precedes the
+      // eviction watermark. An older daemon returns its whole ring in one poll.
+      if(Number.isSafeInteger(replay.next_cursor))cursor=Math.max(cursor,replay.next_cursor);
+      else if(!replay.events?.length)cursor=Math.max(cursor,replay.dropped_before||0);
+      if(replay.more===true)continue;
       if(TERMINAL.has(status.state)) {
         if(cursor<(status.last_event_seq||0))continue;
         if(status.state==='cancelled')throw Object.assign(error(status.error||'The runner acknowledged cancellation. Backend completion remains unverified.','COORDINATOR_CANCELLED'),

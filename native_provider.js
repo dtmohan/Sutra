@@ -1,5 +1,6 @@
 'use strict';
 const crypto=require('node:crypto'),path=require('node:path');
+const {pathToFileURL}=require('node:url');
 const {isDeepStrictEqual}=require('node:util');
 const tokens=require('./media/token_usage');
 const {NativeMemory,isCompaction}=require('./native_memory');
@@ -16,6 +17,9 @@ const WORKTREE_PATCH='worktree_patch';
 const ACTION_KINDS=new Set(['edit','run_tests',WORKTREE_PATCH]);
 const THINK_NEXT='sutraThinkingForNextRequest';
 const HOST_READY_WAIT_MS=1500,HOST_READY_POLL_MS=50;
+const GENERIC_REVIEW_PROGRESS=new Set(['Tracing the requested behavior through the source.',
+  'Gathering source evidence for the review.','Writing the review from the selected source evidence.',
+  'Report progress saved. Continuing the current section.','Recalling saved context for the next review step.']);
 const TASK_RUNNER_EVENTS=new Set(['start','start_existing','step','resume','grant','capability_grant',
   'approve_document','supply_evidence','restart_review','continue_parent_report','accept_provenance']);
 const TASK_STOPPED='Sutra stopped this task. Its saved context, permissions and consumed spending are retained. Check the saved checkpoint before explicitly resuming; no new run was started.';
@@ -173,6 +177,45 @@ function mappingCoverageText(exclusions,evidence){
   const followups=Array.isArray(evidence?.followup_files)?evidence.followup_files.length:evidence?.followup_files;
   if(Number.isSafeInteger(followups)&&followups>0)lines.push(`Follow-up reads covered ${followups} ${noun(followups,'file')}.`);
   return '**Review coverage**\n\n'+lines.join(' ');
+}
+function emptySectionReview(data){
+  const result=data?.result;
+  return result?.admission?.admitted===false&&result.accepted_output==null&&
+    Array.isArray(data.report_sections)&&data.report_sections.length===0;
+}
+function sectionRecoveryText(data,workspace){
+  if(!emptySectionReview(data))return '';
+  const result=data.result;
+
+  const receipt=data.section_recovery;
+  const valid=receipt?.authority==='host_section_review' &&
+    /^[a-f0-9]{32}$/.test(result.invocation_id||'') && receipt.invocation_id===result.invocation_id &&
+    Number.isSafeInteger(receipt.planned_sections) && receipt.planned_sections>0 &&
+    [receipt.off_topic_paragraphs,receipt.unsupported_paragraphs,receipt.inconclusive_sentences]
+      .every(count=>Number.isSafeInteger(count)&&count>=0);
+  const body=[valid?`**0 of ${receipt.planned_sections} sections passed source review.**`:'**No section passed source review.**'];
+  const reasons=[];
+  if(valid){
+    const {off_topic_paragraphs:offTopic,unsupported_paragraphs:unsupported,inconclusive_sentences:inconclusive}=receipt;
+    if(offTopic)reasons.push(`${offTopic} ${offTopic===1?'paragraph':'paragraphs'} did not connect the cited source to the behavior you asked about.`);
+    if(unsupported)reasons.push(`${unsupported} ${unsupported===1?'passage was':'passages were'} incomplete or lacked support in the cited source.`);
+    if(inconclusive)reasons.push(`For ${inconclusive} ${inconclusive===1?'claim':'claims'}, the cited lines also allowed the opposite conclusion.`);
+  }
+  body.push(reasons.join(' ')||'Sutra could not verify a section answering this request against the sources it reviewed.');
+  if(valid && typeof workspace==='string' && path.isAbsolute(workspace) && Array.isArray(receipt.sources)){
+    const links=new Set();
+    for(const source of receipt.sources){
+      const name=source?.path,line=source?.line;
+      if(typeof name!=='string'||!name||name.length>2048||/[\\:\x00-\x1f\x7f\p{Cf}]/u.test(name)||
+         name.split('/').some(part=>!part||part==='.'||part==='..')||!Number.isSafeInteger(line)||line<1)continue;
+      const label=name.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'})[c]).replace(/[\\`*_{}\[\]()#!|~-]/g,'\\$&');
+      const url=pathToFileURL(path.join(workspace,name)).href+'#L'+line;
+      links.add('['+label+':'+line+'](<'+url+'>)');
+      if(links.size===3)break;
+    }
+    if(links.size)body.push('**Source locations the writer received**\n\n'+[...links].map(link=>'- '+link).join('\n'));
+  }
+  return body.join('\n\n');
 }
 function reviewOutputStopText(stop){
   const format=value=>Number.isSafeInteger(value)&&value>=0?value.toLocaleString():undefined;
@@ -1343,9 +1386,21 @@ function install(vscode,context,deps){
       if(!stackChat&&!request.results)stackChat=crypto.randomBytes(32).toString('hex');
       const rememberMemory=id=>memory.remember(id,options,stackChat);
       const shownSections=new Set(), priorSections=new Set(memory.reportSectionReceipts(stackChat));
+      const priorOutcomes=new Set(memory.outcomeReceipts(stackChat));
       const shownBrowserObservations=new Set(),shownBranchObservations=new Set();
-      const assistantHistory=priorSections.size?messages.filter(message=>message.role===vscode.LanguageModelChatMessageRole.Assistant)
+      const assistantHistory=priorSections.size||priorOutcomes.size?messages.filter(message=>message.role===vscode.LanguageModelChatMessageRole.Assistant)
         .map(message=>message.content.filter(part=>part instanceof vscode.LanguageModelTextPart).map(part=>part.value).join('')).join('\n\n'):'';
+      function showOutcome(id,text){
+        if(!identifiedChat)return true;
+        const mark=memory.outcomeMarker(stackChat,currentRunnerTicket?.id,id,text);
+        if(!mark)return true;
+        if(priorOutcomes.has(mark)){
+          const at=assistantHistory.indexOf('<!-- sutra-step:'+mark+' -->');
+          if(at>=0&&assistantHistory.slice(Math.max(0,at-text.length-8),at).trimEnd().endsWith(text.trimEnd()))return false;
+        }
+        void memory.rememberOutcome(stackChat,mark).catch(()=>{});
+        return mark;
+      }
       function showReportSection(section){
         if(shownSections.has(section.receipt_id)||!refreshAccess()||activeCancel.token.isCancellationRequested)return;
         // A disconnected chat may lose streamed text. Only suppress a past
@@ -1550,7 +1605,7 @@ function install(vscode,context,deps){
         return granted;
       }
       const activityToken=activeCancel.token;let activityOpen=true;
-      const renderActivity=chatActivity(vscode,progress,deps.activityLink);
+      const renderActivity=chatActivity(vscode,progress,deps.activityLink,showOutcome);
       let lastWorkflowProgress;
       activityProgress=e=>{
         if(!activityOpen||activityToken.isCancellationRequested)return;
@@ -1564,7 +1619,8 @@ function install(vscode,context,deps){
              typeof e.progress!=='string'||!e.progress.trim()||e.progress.length>500)return;
           audit.orchestration={flowId:e.flow_id,state:e.state,cursor:e.cursor};
           audit.stage='workflow';audit.message=e.progress;publish();
-          const key=JSON.stringify([e.flow_id,e.cursor,e.state,e.disposition,e.progress]);
+          const generic=e.disposition==='continue'&&GENERIC_REVIEW_PROGRESS.has(e.progress);
+          const key=JSON.stringify([e.flow_id,generic?null:e.cursor,e.state,e.disposition,e.progress]);
           if(key!==lastWorkflowProgress){lastWorkflowProgress=key;progress.report(new vscode.LanguageModelTextPart(e.progress+'\n\n'));}
           return;
         }
@@ -1629,6 +1685,7 @@ function install(vscode,context,deps){
                 return;
               }
               flow={...cachedFlow,task_stack:inspected.task_stack,focused_flow:inspected.focused_flow,
+                data:cachedFlow.data??inspected.data,
                 mapping_exclusions:inspected.mapping_exclusions??cachedFlow.mapping_exclusions,
                 recovery:inspected.recovery,report_sections:inspected.report_sections,action_receipt:inspected.action_receipt,
                 browser_observation:inspected.browser_observation,browser_result:inspected.browser_result};
@@ -1704,7 +1761,8 @@ function install(vscode,context,deps){
             legacyResume=!pending.stackChat;
             const old=await deps.request({op:'orchestrate',event:'inspect',flow_id:pending.flow_id,...flowScope(pending)},activeCancel.token);
             managed ||= !!old.task_stack;
-            const completedAction=submission&&old.flow_id===submission.flowId&&(settledWorktree(old)||settledBrowser(old));
+            const completedAction=submission&&old.flow_id===submission.flowId&&
+              (settledWorktree(old)||settledBrowser(old)||old.state==='DONE'&&emptySectionReview(old.data));
             if(submission&&!completedAction&&(old.cursor!==submission.cursor||(['DONE','CANCELLED'].includes(old.state)&&!restartableReview(old)))){
               resumeUnavailable('The saved Sutra request advanced. Choose Resume from the current pause in Sutra Monitor.');
               return;
@@ -1731,6 +1789,10 @@ function install(vscode,context,deps){
             }else if(['DONE','CANCELLED'].includes(old.state)){
               await rememberFlow(old,undefined,chatKey,pending.stackChat);
               if(old.conversation?.document_verification)flow=old;
+              if(old.state==='DONE'&&emptySectionReview(old.data)){
+                flow=old;prompt=old.prompt||prompt;conversationId=old.conversation_id;
+                resuming=true;audit.memoryUsed=true;
+              }
             }
             else {
 
@@ -1973,10 +2035,12 @@ function install(vscode,context,deps){
             const recovery=restartableReview(flow)&&flow.recovery.kind==='parent_output_recovery'?'\n\n'+resumeAction(flow):'';
             progress.report(new vscode.LanguageModelTextPart(body+recovery));
           }else{
-            progress.report(new vscode.LanguageModelTextPart('Sutra withheld the response: '+r.admission.errors.join('; ')));
+            const recovery=sectionRecoveryText(data,deps.workspace());
+            progress.report(new vscode.LanguageModelTextPart(recovery||'Sutra withheld the response: '+r.admission.errors.join('; ')));
             const suggestion=data.suggested_verification;
             if(suggestion?.authority==='host_source_check'&&typeof suggestion.markdown==='string')
               progress.report(new vscode.LanguageModelTextPart('\n\n'+suggestion.markdown));
+            else if(recovery)progress.report(new vscode.LanguageModelTextPart('\n\nFor a new review, ask Sutra to trace the behavior from a particular entry point and show which lines establish the result.'));
           }
           publish();return;
         }
@@ -2107,4 +2171,4 @@ function install(vscode,context,deps){
     clearAccess('Chat disconnected. The runner retains its current request.',false);
   }};
 }
-module.exports={install,latestRequest,observationText,conversationMarkdown,mappingCoverageText};
+module.exports={install,latestRequest,observationText,conversationMarkdown,mappingCoverageText,sectionRecoveryText};

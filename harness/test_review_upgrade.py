@@ -431,7 +431,7 @@ class RemoteCapacityUpgradeTests(unittest.TestCase):
     step = fixture.OrchestrationTests.step
     until = fixture.OrchestrationTests.until
 
-    def paused_review(self, *, inference_started=False, prepared_only=False):
+    def paused_review(self, *, inference_started=False, prepared_only=False, placement=False):
         self.ws = self.ws.resolve()
         self.meta['workspace'] = str(self.ws)
         for path in sorted(self.ws.glob('part*.py'))[1:]:
@@ -439,7 +439,8 @@ class RemoteCapacityUpgradeTests(unittest.TestCase):
         self.prompt = 'Explain the project architecture with source references. ' + self.prompt
         high = 'sutra:remote/fixture-64k'
         self.s.close()
-        with patch('governance.policy_hash', return_value=upgrade.REMOTE_CAPACITY_PREDECESSOR):
+        predecessor = upgrade.PLACEMENT_PREDECESSOR if placement else upgrade.REMOTE_CAPACITY_PREDECESSOR
+        with patch('governance.policy_hash', return_value=predecessor):
             self.s = InvocationLedger(self.root / 'state.sqlite')
             handle(self.root, self.ws, {'op': 'auto_new', 'goal': self.prompt, 'roots': ['.']})
             self.meta = json.loads((self.root / 'workspace.json').read_text())
@@ -460,6 +461,12 @@ class RemoteCapacityUpgradeTests(unittest.TestCase):
                 'runtime': {'kind': 'model_capacity', 'stage': 'remote_dispatch',
                             'model': high, 'inference_started': inference_started,
                             'plan': {'model': high, 'instance': {'pid': 42}, 'decision': 'FIN'}}})
+            if placement:
+                plan = {'profile': 'remote-nvidia-v1', 'provider': 'remote_llama', 'model': high,
+                        'decision': 'BRIDGE', 'blocker': 'measurement_unavailable', 'admitted': False,
+                        'available': False, 'sample': None, 'observation_failure': {'stage': 'identity_preflight'}}
+                block = ResourceWait(dict(plan, runtime={'kind': 'model_capacity', 'stage': 'remote_dispatch',
+                    'model': high, 'inference_started': inference_started, 'plan': dict(plan)}))
             with patch('chat_runtime.answer', side_effect=block), patch('provider_resources.recover', return_value=None):
                 stopped = self.step(ready, tier='high', models=dict(fixture.MODELS, high=high))
             self.assertEqual(stopped['state'], 'PAUSED')
@@ -499,6 +506,34 @@ class RemoteCapacityUpgradeTests(unittest.TestCase):
             self.assertEqual(self.s.db.execute('SELECT id,record_json FROM repository_receipts ORDER BY seq')
                              .fetchall()[:len(receipts)], receipts)
             self.assertTrue(self.s.verify_invocations(sid))
+
+    def test_placement_upgrade_preserves_paid_preflight_and_requires_fresh_admission(self):
+        stopped, sid = self.paused_review(placement=True, prepared_only=True)
+        fid, owner = stopped['flow_id'], stopped['execution_id']
+        before = review_budget.usage(self.s, sid)
+        pins = self.s.pinned(sid)
+        with patch('review_upgrade.release_pair', return_value=False):
+            self.assertIsNone(upgrade.offer(self.s, fid, flow.info(self.s, fid)[1]))
+        with patch('review_upgrade.release_pair', return_value=True):
+            notice = flow.response(self.s, fid)
+            self.assertEqual(notice['recovery']['kind'], 'compatible_review_upgrade')
+            adopted = self.step(notice, event='restart_review', confirmed=True)
+            self.assertEqual(adopted['execution_id'], owner)
+            self.assertEqual(stopped['binding'], adopted['binding'])
+            self.assertEqual(self.s.pinned(sid), pins)
+            self.assertEqual(review_budget.usage(self.s, sid), before)
+            self.assertTrue(upgrade.recorded(self.s, fid)['remote_capacity_source_receipt'])
+            with patch('provider_resources.require_resources') as probe:
+                resumed = self.step(adopted, event='resume', tier='high')
+                probe.assert_called_once()
+            self.assertEqual(resumed['flow_id'], fid)
+            self.assertEqual(resumed['execution_id'], owner)
+
+    def test_placement_upgrade_rejects_unresolved_inference(self):
+        paused, _ = self.paused_review(placement=True, prepared_only=True, inference_started=True)
+        fid = paused['flow_id']
+        with patch('review_upgrade.release_pair', return_value=True):
+            self.assertIsNone(upgrade.offer(self.s, fid, flow.info(self.s, fid)[1]))
 
     def test_changed_prepared_source_refuses_upgrade_without_git_provenance(self):
         stopped, sid = self.paused_review(prepared_only=True)

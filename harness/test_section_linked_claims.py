@@ -79,9 +79,11 @@ class LinkedClaims(unittest.TestCase):
         self.assertEqual(view['sentences']['2'][1], [labels['calc']['caller']])
         self.assertEqual(set(view['inverse_claims']), {'0'})
 
-    def publish(self, inverse, packet=None):
+    def publish(self, inverse, packet=None, *, verdicts=None):
         ledger = Mock()
-        approval = {'verdicts': {'0': 'supported', '1': 'supported'}, 'inverse_verdicts': {'0': inverse}}
+        approval = {'verdicts': verdicts or {'0': 'supported', '1': 'supported'}, 'inverse_verdicts': {'0': inverse}}
+        if self.plan.get('request_relevance_check'):
+            approval['request_relevance'] = 'directly_answers'
         ledger.load_result.side_effect = [self.output, approval]
         ledger.db.execute.return_value.fetchone.return_value = [json.dumps(packet or self.packet())]
         entries = {(1, 'section_writer', None): [('writer', 'wr', 'accepted')],
@@ -100,6 +102,20 @@ class LinkedClaims(unittest.TestCase):
         settled = self.publish('contradicted')
         self.assertIn('rebuild', settled['markdown'])
         self.assertEqual(settled['cited_paths'], {'app.ts', 'calc.ts', 'format.ts'})
+
+    def test_standalone_claim_needs_its_inverse_even_when_the_neighbor_fails(self):
+        self.plan.update(version=15, request_relevance_check=2)
+        verdicts = {'0': 'supported_alone', '1': 'insufficient'}
+        for inverse in ('insufficient', 'supported'):
+            rejected = self.publish(inverse, verdicts=verdicts)
+            self.assertIsNone(rejected['markdown'])
+            self.assertEqual(rejected['inconclusive_sentences'], 1)
+        accepted = self.publish('contradicted', verdicts=verdicts)
+        self.assertIn('rebuild', accepted['markdown'])
+        self.assertEqual(accepted['cited_paths'], {'app.ts', 'calc.ts'})
+        self.assertEqual(accepted['partial_paragraphs'], 1)
+        dependent = self.publish('insufficient', verdicts={'0': 'supported_alone', '1': 'supported'})
+        self.assertIsNone(dependent['markdown'])
 
     def test_substituted_evidence_or_question_fails_packet_replay(self):
         for tamper in ('evidence', 'question_links'):

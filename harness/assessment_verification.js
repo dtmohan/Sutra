@@ -118,6 +118,14 @@ function returnScope(statement) {
   }
 }
 
+function parseStartForReturn(statement) {
+  // A source page can start inside the previous function. Its unmatched closing
+  // braces do not invalidate a subsequent top-level function declaration.
+  let top = statement;
+  while (top.parent && top.parent !== sf) top = top.parent;
+  return ts.isFunctionDeclaration(top) && top.name && top.body ? top.getStart(sf) : 0;
+}
+
 function returnFields() {
   const facts = [];
   const unresolved = new Set();
@@ -126,10 +134,15 @@ function returnFields() {
     if (path.length >= 8) { overflow = true; return; }
     const assignments = effectiveAssignments(object);
     const direct = Object.create(null);
+    const directLines = Object.create(null);
     for (const entry of assignments) {
       const value = memberPath(entry.value);
       // Omit an oversized sibling map rather than selecting arbitrary siblings.
-      if (!entry.uncertain && value && value.length <= 128) direct[[...path, entry.name].join('.')] = value;
+      if (!entry.uncertain && value && value.length <= 128) {
+        const key = [...path, entry.name].join('.');
+        direct[key] = value;
+        directLines[key] = sf.getLineAndCharacterOfPosition(entry.node.getStart(sf)).line;
+      }
     }
     const siblings = Object.keys(direct).length <= 16 ? direct : {};
     for (const entry of assignments) {
@@ -148,6 +161,7 @@ function returnFields() {
         if (preferred === fallback) continue;
         if (facts.length >= 32) { overflow = true; return; }
         facts.push({...scope, field:name, preferred, fallback, direct:siblings,
+                    direct_lines:siblings === direct ? directLines : {},
                     line:sf.getLineAndCharacterOfPosition(entry.node.getStart(sf)).line, return_line:returnLine});
       }
     }
@@ -161,10 +175,11 @@ function returnFields() {
       // A clipped tail after a completed return is common in source receipts.
       // Reject parse errors through this return and an unterminated return at EOF.
       const endToken = node.getLastToken(sf);
+      const start = input.operation === 'scoped_return_fields' ? parseStartForReturn(node) : 0;
       if (ts.isObjectLiteralExpression(expr) && endToken &&
           (node.end < sf.text.trimEnd().length || endToken.kind === ts.SyntaxKind.SemicolonToken) &&
-          !sf.parseDiagnostics.some(d => d.start < node.end ||
-            (d.start === node.end && endToken.kind !== ts.SyntaxKind.SemicolonToken))) {
+          !sf.parseDiagnostics.some(d => d.start + (d.length || 0) >= start &&
+            (d.start < node.end || (d.start === node.end && endToken.kind !== ts.SyntaxKind.SemicolonToken)))) {
         // Receipts sometimes begin at a return inside a function. If its
         // enclosing control flow is missing, identify candidates for follow-up
         // without asserting that this expression determines the function result.
@@ -178,7 +193,7 @@ function returnFields() {
   return {status:sf.parseDiagnostics.length ? 'incomplete' : 'parsed', facts, unresolved:[...unresolved]};
 }
 
-if (input.operation === 'return_fields') {
+if (input.operation === 'return_fields' || input.operation === 'scoped_return_fields') {
   process.stdout.write(JSON.stringify(returnFields()));
 } else {
   visit(sf);

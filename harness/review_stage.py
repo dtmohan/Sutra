@@ -3,8 +3,8 @@ from context_manager import ContextBudgetExceeded, InvalidUpdate, canonical, sha
 from reasoning_policy import capabilities, ladder, make, validate as validate_reasoning
 
 
-VERSION = 12
-VERSIONS = (4, 5, 6, 7, 8, 9, 10, 11, VERSION)
+VERSION = 15
+VERSIONS = (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, VERSION)
 ROLES = ('section_writer', 'section_reviewer')
 FULL_OUTPUT = 4096
 SECTION_OUTPUT = 2048

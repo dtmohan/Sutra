@@ -9,7 +9,7 @@ const crypto = require('node:crypto');
 const {spawn, spawnSync} = require('node:child_process');
 const {EventEmitter} = require('node:events');
 const {digestFor, Coordinator, readPrivate, atomicPrivate} = require('../coordinator_service');
-const {rpc: clientRPC} = require('../coordinator_client');
+const {CoordinatorClient, rpc: clientRPC} = require('../coordinator_client');
 const root = path.resolve(__dirname, '..');
 const checks = [];
 const pause = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
@@ -250,6 +250,24 @@ async function bounds() {
     const replay = await rpc(subject, 'events', {id: events.id, chat_key: events.chat_key, after: 0});
     assert(replay.dropped_before > 0, 'Activity replay should disclose evicted diagnostic events');
     assert(Buffer.byteLength(JSON.stringify(replay.events)) <= 600000);
+    const reloaded = new CoordinatorClient({workspace:subject.workspace,storage:subject.storage,extensionPath:root,
+      python:subject.config.python});
+    const ticket = {id:events.id,chatKey:events.chat_key}, shown = [];
+    await assert.rejects(reloaded.resume({...ticket,chatKey:'e'.repeat(64)}),/belongs to another chat/);
+    await reloaded.resume(ticket,{onActivity:event=>shown.push(event)});
+    const expected = replay.events.filter(row=>row.seq>replay.dropped_before||
+      ['start','control','finish','report_section'].includes(row.event.kind)).map(row=>row.event);
+    assert.deepEqual(shown,expected,'Reattach replays retained calls and sections once, in sequence across an eviction gap');
+    const finishes = shown.filter(event=>event.kind==='finish');
+    assert.equal(new Set(finishes.map(event=>event.id)).size,150);
+    assert(finishes.every(event=>event.outcome?.route==='workspace'));
+    assert(replay.events.some(row=>row.seq<replay.dropped_before&&row.event.kind==='finish'));
+    const page = await rpc(subject,'events',{id:events.id,chat_key:events.chat_key,after:0,ordered:true});
+    assert(page.more&&page.next_cursor<page.dropped_before);
+    assert.equal(page.events.length,128);
+    assert.equal(page.next_cursor,page.events.at(-1).seq);
+    assert.equal(dispatches(subject).filter(row=>row.request.tag==='bounded-events').length,1);
+    reloaded.dispose();
     assert.equal((await status(subject, events)).state, 'completed');
     await ack(subject, events);
     checks.push('Diagnostic event replay has a byte bound and reports gaps without changing execution settlement');
@@ -520,6 +538,16 @@ async function reportSectionReplay() {
     assert(replay.dropped_before > before.last_event_seq);
     assert.deepEqual(replay.report_sections.map(event => event.section), [first, second],
       'A gap in diagnostic activity must still replay retained report receipts');
+    const finish = {kind:'finish',id:'e'.repeat(32),seq:2,role:'section_writer',model:'fixture-model',
+      status:'accepted',outcome:{version:1,kind:'draft_prepared',paragraphs:1}};
+    coordinator.event(job,finish);
+    for(let i=0;i<1030;i++)coordinator.event(job,{kind:'workflow',progress:'Checking source evidence'});
+    const retained=coordinator.rpc({op:'events',id,chat_key:chat,ordered:true});
+    assert(retained.events.length<=1024);
+    assert.equal(retained.report_sections,undefined);
+    assert.equal(retained.active_calls,undefined);
+    assert.deepEqual(retained.events.filter(row=>['report_section','finish'].includes(row.event.kind))
+      .map(row=>row.event.kind==='finish'?row.event:row.event.section),[first,second,finish]);
     checks.push('Cumulative report receipts are emitted once and replayed after bounded diagnostic-event eviction');
   } finally {
     // This fixture exercises settlement and replay without running its queue.

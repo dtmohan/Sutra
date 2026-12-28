@@ -71,6 +71,17 @@ class SectionDiscoveryEvidenceTests(unittest.TestCase):
         with patch('review_discovery.checkpoint_receipts', return_value=records):
             self.assertFalse(section_synthesis._question_links(
                 section_synthesis._inventory(self.s, sid, 'writer', source, 12)))
+        records = review_discovery.checkpoint_receipts(
+            self.s, sid, source, include_questions=True, include_call_targets=True)
+        with patch('review_discovery.checkpoint_receipts', return_value=records):
+            mapped = section_synthesis._inventory(self.s, sid, 'writer', source, 14)
+            returns = section_synthesis._return_sources(mapped, groups[1])
+            self.assertEqual([row['symbol'] for row in returns], ['enrich'])
+            for record in records:
+                for address in record.get('mapped_calls', ()):
+                    address['target_sha256'] = '0' * 64
+            mismatched = section_synthesis._inventory(self.s, sid, 'writer', source, 14)
+            self.assertEqual(section_synthesis._return_sources(mismatched, groups[1]), [])
         self.assertEqual(before, review_budget.usage(self.s, sid))
         self.assertTrue(self.s.audit_valid())
 

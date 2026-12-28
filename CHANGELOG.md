@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.61.14
+
+- Chat shows what each review call requested, drafted or checked as it finishes, including child checkpoints and the reason for a withheld call. Source references appear when the recorded outcome supplies them.
+- A focused review can publish an independently supported finding from a mixed paragraph. When no section qualifies, the review explains what prevented publication and points to source evidence already gathered.
+
+## 0.61.13
+
+- A focused review can use one remaining source read to inspect a mapped helper whose result the caller returns. The read uses the task’s existing permissions and spending limits.
+
+## 0.61.12
+
+- Focused reviews rank call sites across the source already gathered for the task before choosing the four excerpts shown to the writer. This preserves a requested branch and the implementation supplying its output if the first flow shortlist missed the caller.
+
+## 0.61.11
+
+- Focused reviews retain an already-read helper when its result feeds the caller’s return, including when a different helper prompted the model’s follow-up question. The flow and assessment share these source excerpts within the existing evidence limit.
+
+## 0.61.10
+
+- Focused reviews carry the caller and callee excerpts into the maintainer assessment. The source checker can verify a complete return inside a function even when its source page starts partway through the previous function, and links the relevant field assignments.
+
+## 0.61.9
+
+- An opted-in RTX profile can try one supervised GPU-layer placement for a saved task when only its cold VRAM estimate narrowly misses. The registered model and context stay fixed. Both GPU and host memory must cover the proposed placement.
+
 ## 0.61.8
 
 - Integrates the 0.61.5 review improvements. Sutra reads available model capacity at startup and can follow unanswered questions within the existing budget while reserving room for the report. Recommendations are checked against cited implementation evidence.

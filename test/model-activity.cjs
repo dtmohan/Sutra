@@ -120,12 +120,13 @@ console.log('PASS bounded activity framing, Unicode, identity, sequence, interru
  emit({kind:'thinking',id:'visible',text:'Real model deliberation.'});
  emit({kind:'thinking',id:'visible',text:' More evidence.'});
  emit({kind:'finish',id:'visible',status:'accepted',usage:{input_tokens:17,output_tokens:29}});
- assert(parts.every(p=>p instanceof Thinking), 'Host metadata and reasoning must not leak into ordinary answer text');
+ assert(parts.slice(0,-1).every(p=>p instanceof Thinking));
  assert(parts.some(p=>p.value.includes('Child review · large')&&p.value.includes('Reasoning control: low')));
  assert(parts.some(p=>p.value==='Real model deliberation.'));
  assert(parts.some(p=>p.value===' More evidence.'));
  assert(parts.some(p=>p.value.includes('Protocol: checks passed')&&p.value.includes('17 input / 29 output tokens')));
- assert.equal(parts.at(-1).metadata.vscode_reasoning_done,true);
+ assert.equal(parts.at(-2).metadata.vscode_reasoning_done,true);
+ assert(parts.at(-1) instanceof Text&&parts.at(-1).value.includes('without a recorded outcome description'));
  const completedCount=parts.length;
  emit({kind:'thinking',id:'visible',text:'late private detail'});
  assert.equal(parts.length,completedCount);
@@ -133,9 +134,52 @@ console.log('PASS bounded activity framing, Unicode, identity, sequence, interru
  emit({kind:'start',id:'old-host',model:'large',role:'subagent'});
  emit({kind:'thinking',id:'old-host',text:'PRIVATE DIAGNOSTIC'});
  emit({kind:'finish',id:'old-host',status:'accepted'});
- assert.equal(parts.length,completedCount, 'An old host must use the archive instead of exposing reasoning as answer text');
+ assert.equal(parts.length,completedCount+1,'An old host can show a public completion summary');
  assert(!parts.some(p=>p.value.includes('PRIVATE DIAGNOSTIC')));
  console.log('PASS quiet metadata-only calls, authentic inline thinking with protocol details, and old-host privacy');
+}
+
+// Public outcomes use only host-validated result fields. Test the actual bridge
+// decoder and report sink, with concurrent calls and duplicate replay.
+{
+ class Text{constructor(value){this.value=value;}}
+ class Thinking{constructor(value,id,metadata){Object.assign(this,{value,id,metadata});}}
+ const parts=[],events=[];
+ const display=require('../model_activity').chatActivity({LanguageModelTextPart:Text,LanguageModelThinkingPart:Thinking},{report:p=>parts.push(p)});
+ const wire=decoder(e=>{events.push(e);display(e);},()=>{});
+ const send=e=>wire.write(Buffer.from('SUTRA_EVENT '+JSON.stringify(e)+'\n'));
+ const begin=(id,role)=>send({kind:'start',id,role,seq:1,model:'fixture'});
+ const finish=(id,seq,outcome,status='accepted')=>send({kind:'finish',id,seq,status,outcome:{version:1,...outcome}});
+ begin('reader','review_reader');begin('child','subagent');
+ send({kind:'thinking',id:'reader',seq:2,text:'private fixture marker'});
+ finish('child',2,{kind:'child_checkpoint',citations:2,path:'src/例.ts',line:19});
+ finish('reader',3,{kind:'tool_requested',tool:'read',path:'src/cache.ts',line:12,notes:'private fixture marker'});
+ const reader=events.at(-1);
+ assert(!JSON.stringify(reader).includes('private fixture marker'));
+ assert.equal(parts.at(-2).metadata.vscode_reasoning_done,true);
+ assert(parts.at(-1).value.includes('Requested a read of `src/cache.ts:12`'));
+ assert(parts.some(p=>p instanceof Text&&p.value.includes('checkpoint with 2 source citations')&&p.value.includes('src/例.ts:19')));
+ display(reader);assert.equal(parts.filter(p=>p instanceof Text).length,2);
+ begin('writer','section_writer');
+ finish('writer',2,{kind:'draft_prepared',paragraphs:3,path:'../secret',draft:'unpublished fixture marker'});
+ begin('checker','section_reviewer');
+ finish('checker',2,{kind:'claims_checked',supported:1,contradicted:0,insufficient:2,relevance:'off_topic',path:'[link](command:unsafe)'});
+ begin('truncated','architect');
+ finish('truncated',2,{kind:'call_withheld',reason:'output_limit',error:'private fixture marker'},'withheld');
+ begin('router','conversation');finish('router',2,{kind:'route_selected',route:'conversation'});
+ begin('chooser','review_reader');finish('chooser',2,{kind:'source_reads_selected',reads:2,path:'src/a.ts',line:40});
+ begin('ready','review_reader');finish('ready',2,{kind:'source_reads_selected',reads:0});
+ begin('interrupted','subagent');send({kind:'thinking',id:'interrupted',seq:2,text:'private fixture marker'});wire.close();
+ const shown=parts.filter(p=>p instanceof Text).map(p=>p.value);
+ assert.equal(shown.length,8);
+ assert(shown[2].includes('Drafted 3 paragraphs for checking'));
+ assert(shown[3].includes('Reviewed 3 claims (1 supported, 2 with insufficient evidence)')&&shown[3].includes('off topic'));
+ assert(shown[4].includes('output limit'));assert(shown[5].includes('2 source reads, starting at `src/a.ts:40`'));
+ assert(shown[6].includes('no further source reads'));assert(shown[7].includes('interrupted'));
+ assert(!shown.join('').match(/fixture marker|\.\.\/secret|command:/));
+ const replay=[],displayAgain=require('../model_activity').chatActivity({LanguageModelTextPart:Text},{report:p=>replay.push(p)});
+ displayAgain(reader);displayAgain(reader);assert.equal(replay.length,1);
+ console.log('PASS per-call public outcomes, roles, source anchors, interleaving, withholding, quiet greetings, replay and privacy');
 }
 
 // Host progress text is distinct from model reasoning and appears at most once.
@@ -150,7 +194,7 @@ console.log('PASS bounded activity framing, Unicode, identity, sequence, interru
  emit({kind:'progress',id:'live',seq:3,generation_progress:progressSnapshot()});
  emit({kind:'progress',id:'live',seq:4,generation_progress:progressSnapshot()});
  emit({kind:'finish',id:'live',seq:5,status:'accepted',generation_progress:progressSnapshot({alert:false,finished:true})});
- assert.equal(parts.filter(p=>p instanceof Text).length,1);
+ assert.equal(parts.filter(p=>p instanceof Text).length,2,'One progress notice and one completed-call summary');
  assert(parts.find(p=>p instanceof Text).value.includes('literal signal; correctness unverified'));
  assert(!parts.find(p=>p instanceof Text).value.includes('PRIVATE MODEL COMMENTARY'));
  assert(parts.some(p=>p instanceof Thinking&&p.value==='PRIVATE MODEL COMMENTARY'));

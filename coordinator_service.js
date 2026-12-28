@@ -299,6 +299,7 @@ class Coordinator {
     job.events.push(row);job.event_bytes += Buffer.byteLength(canonical(row));
     while (job.event_bytes > MAX_EVENTS || job.events.length > 1024) {
       let index = job.events.findIndex(item => ['thinking','progress'].includes(item.event.kind));
+      if (index < 0) index = job.events.findIndex(item => !['finish','report_section'].includes(item.event.kind));
       if (index < 0) index = Math.max(0,job.events.findIndex(item => item.event.kind!=='report_section'));
       const [removed] = job.events.splice(index, 1);
       job.event_bytes -= Buffer.byteLength(canonical(removed));job.dropped_before = Math.max(job.dropped_before,removed.seq);
@@ -552,8 +553,14 @@ class Coordinator {
     if (frame.op === 'events') {
       const after = frame.after ?? 0;
       if (!Number.isSafeInteger(after) || after < 0 || after > job.last_event_seq) throw new Error('Invalid coordinator event cursor');
-      return {id:job.id,events:job.events.filter(item => item.seq > after),last_event_seq:job.last_event_seq,
-        dropped_before:job.dropped_before,state:job.state,
+      const replay = {id:job.id,events:job.events.filter(item => item.seq > after),last_event_seq:job.last_event_seq,
+        dropped_before:job.dropped_before,state:job.state};
+      if (frame.ordered === true) {
+        const page = replay.events.slice(0,128);
+        const more = page.length < replay.events.length;
+        return {...replay,events:page,more,next_cursor:more?page[page.length-1].seq:job.last_event_seq};
+      }
+      return {...replay,
         report_sections:job.dropped_before>after ? job.events.filter(item => item.seq<=job.dropped_before &&
           item.event.kind==='report_section').map(item => item.event) : [],
         active_calls:job.events.filter(item => ['start','control'].includes(item.event.kind)).map(item => item.event)};

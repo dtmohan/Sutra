@@ -42,6 +42,59 @@ class OrchestrationTests(unittest.TestCase):
             if out['state']==phase:return out
         self.fail('Flow never reached '+phase+': '+str(out))
     def children(self):return self.until('CHILDREN')
+
+    def test_empty_source_review_reopens_from_terminal_receipt_without_reading_or_spending(self):
+        self.ws = self.ws.resolve()
+        self.meta['workspace'] = str(self.ws)
+        chat = 'b' * 64
+        state = self.step(chat_key=chat)
+        for _ in range(40):
+            if state['state'] == 'SYNTHESIS':
+                break
+            self.assertNotIn(state['state'], ('DONE', 'PAUSED'))
+            state = self.step(state, chat_key=chat)
+        self.assertEqual(state['state'], 'SYNTHESIS')
+
+        def empty_report(out, snapshot):
+            iid = out['result']['invocation_id']
+            return {**out, 'report_sections': [], 'report_markdown': 'Unpublished draft',
+                    'result': {**out['result'], 'accepted_output': None,
+                               'admission': {'admitted': False, 'errors': ['Private model text']}},
+                    'section_recovery': {'authority': 'host_section_review', 'invocation_id': iid,
+                        'planned_sections': 3, 'off_topic_paragraphs': 7, 'unsupported_paragraphs': 0,
+                        'inconclusive_sentences': 0, 'private': 'Unpublished draft',
+                        'sources': [{'path': f'part{i}.py', 'line': 1, 'quote': 'private'} for i in range(4)]}}
+
+        with patch.object(flow, 'with_provenance', side_effect=empty_report):
+            for _ in range(40):
+                state = self.step(state, chat_key=chat)
+                if state['state'] == 'DONE':
+                    break
+        self.assertEqual(state['state'], 'DONE')
+        fid, sid, result = state['flow_id'], state['binding']['session'], state['data']['result']
+        event = m.events(self.s, fid)[-1]
+        recovery = event['data']['section_recovery']
+        self.assertEqual(recovery['invocation_id'], result['invocation_id'])
+        self.assertEqual(recovery['sources'], [{'path': f'part{i}.py', 'line': 1} for i in range(3)])
+        self.assertNotIn('private', canonical(event['data']).lower())
+        self.assertNotIn('draft', canonical(event['data']).lower())
+        spent = review_budget.usage(self.s, sid)['used']
+        self.s.close()
+        self.s = InvocationLedger(self.root / 'state.sqlite')
+        self.tier = 'high'
+        with patch.object(self, 'provider', side_effect=AssertionError('No inference on reattach')), \
+                patch('repository_tools.execute', side_effect=AssertionError('No file read on reattach')):
+            with self.assertRaisesRegex(InvalidUpdate, 'another Sutra chat'):
+                self.step(state, event='inspect', chat_key='c' * 64)
+            restored = self.step(state, event='inspect', chat_key=chat)
+            latest = self.step(event='recoverable_review', chat_key=chat)
+        self.assertEqual(latest['data'], restored['data'])
+        self.assertEqual(restored['cursor'], state['cursor'])
+        self.assertEqual(restored['binding'], state['binding'])
+        self.assertEqual(restored['data'], {'section_recovery': recovery, 'report_sections': [],
+            'result': {'invocation_id': result['invocation_id'], 'accepted_output': None,
+                       'admission': {'admitted': False, 'errors': []}}})
+        self.assertEqual(review_budget.usage(self.s, sid)['used'], spent)
     def test_explicit_codebase_review_needs_no_provider_before_workspace_access(self):
         self.ws = self.ws.resolve()  # The VS Code bridge supplies a canonical workspace path.
         prompt = 'can you review the codebase please'

@@ -879,8 +879,9 @@ class InvocationGateway:
         token = _permit.set(permit); error = None; proposal = None; record = None
         failure_kind = None
         repairable = False
+        response_decode_failed = False
         resource_wait = None
-        from model_activity import scope
+        from model_activity import call_outcome, scope
         try:
             from lifecycle import call_deadline
             with scope(envelope) as activity, (call_deadline(call_seconds) if envelope.get('transport_timing') else nullcontext()):
@@ -888,7 +889,7 @@ class InvocationGateway:
                 if isinstance(self.provider,LocalModel) and observe(name)!=identity:
                     raise InvalidUpdate('Model identity changed during inference')
         except Exception as exc:
-            from local_model import OutputLimitExceeded, StructuredOutputRejected
+            from local_model import OutputLimitExceeded, StructuredOutputRejected, transport_observation
             from monitoring import ResourceWait
             if isinstance(exc, ResourceWait):
                 resource_wait = exc
@@ -899,6 +900,9 @@ class InvocationGateway:
             repairable = isinstance(exc, StructuredOutputRejected)
             error = type(exc).__name__ + ': ' + str(exc)
             record = getattr(exc, 'call_record', None) or record or {'call_id': call_id, 'ok': False, 'error': error}
+            if isinstance(exc, json.JSONDecodeError):
+                observation = transport_observation(record)
+                response_decode_failed = bool(observation and observation['phase'] == 'decode')
         finally: _permit.reset(token)
         ledger = self._phase_ledger('finalize')
         try:
@@ -912,7 +916,16 @@ class InvocationGateway:
                                      progress, record.get('transport') if isinstance(record,dict) else None,
                                      remote_admission_refresh=record.get('remote_admission_refresh')
                                      if isinstance(record, dict) and record.get('provider') == 'sutra_remote' else None)
-            activity.finish(result['admission']['admitted'], measured(record))
+            category = failure_kind
+            if resource_wait is not None:
+                category = 'resource_wait'
+            elif error and category is None:
+                category = 'invalid_response' if repairable or response_decode_failed else 'provider_error'
+            try:
+                outcome = call_outcome(role, payload, result, category)
+            except Exception:
+                outcome = None  # An optional UI projection cannot invalidate a settled call.
+            activity.finish(result['admission']['admitted'], measured(record), outcome=outcome)
             result['token_usage'] = history(ledger.db, run_id=self.run_id)
             if error and not repairable: result['blocked'] = error
             if failure_kind is not None: result['failure_kind'] = failure_kind

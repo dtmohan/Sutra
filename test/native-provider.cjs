@@ -1,6 +1,6 @@
 'use strict';
 const assert=require('node:assert/strict');
-const {install,latestRequest}=require('../native_provider');
+const {install,latestRequest,sectionRecoveryText}=require('../native_provider');
 const {forRequest}=require('../model_selection');
 const noop=()=>{},disposable=()=>({dispose:noop});
 class EventEmitter{
@@ -14,6 +14,15 @@ class Call{constructor(callId,name,input){Object.assign(this,{callId,name,input}
 class Result{constructor(callId,content){Object.assign(this,{callId,content});}}
 class CTS{constructor(){const listeners=[];this.token={isCancellationRequested:false,onCancellationRequested:f=>{listeners.push(f);return disposable();}};this.cancel=()=>{this.token.isCancellationRequested=true;for(const f of listeners)f();};}dispose(){}}
 const lastInvocation=new WeakMap();
+function emptySectionReview(data){
+ const invocation='9'.repeat(32);
+ return {...data,report_sections:[],report_markdown:'private draft',report_completion_markdown:'private closing',
+  section_recovery:{authority:'host_section_review',invocation_id:invocation,planned_sections:3,
+   off_topic_paragraphs:7,unsupported_paragraphs:0,inconclusive_sentences:1,
+   sources:[{path:'../foreign.ts',line:10},{path:'outside\\target.ts',line:2},{path:'C:/other.ts',line:1},
+    {path:'src/cache #1.ts',line:12},{path:'src/cache #1.ts',line:12}]},
+  result:{...data.result,invocation_id:invocation,admission:{admitted:false,errors:['private rejection']},accepted_output:null}};
+}
 function setup(saved={}){
  const configurationListeners=[];
  let provider,tool,accessTool,agentAccessTool,kind='edit',pick=0,discoveries=0,hold;const commands={},contextKeys={},uiCalls=[],copied=[],calls=[],statuses=[],routeEvents=[],models={low:'model-a',mid:'model-b',high:'model-c'},cfg={nativeEnabled:true},policies={},overrides={};
@@ -217,6 +226,30 @@ function setup(saved={}){
   assert(!rendered.includes('PRIVATE-DETAIL'));
   assert(!rendered.includes('Unverified draft text'));
   checks.push('a source-derived check stays visible in chat when all model sections are withheld');
+ }
+ {
+  const host=setup();await host.arm();host.kind('report');
+  const backend=host.deps.request;
+  host.deps.request=async(m,t)=>{
+   const out=await backend(m,t);
+   return m.event==='step'&&out.state==='DONE'?{...out,data:emptySectionReview(out.data)}:out;
+  };
+  const response=await host.send('auto',[{role:1,content:[new Text('Review the cache behavior')]}]);
+  const body=response.map(part=>part.value||'').join('');
+  assert(body.includes('0 of 3 sections passed source review'));
+  assert(body.includes('7 paragraphs did not connect the cited source to the behavior'));
+  assert(body.includes('cited lines also allowed the opposite conclusion'));
+  assert.equal(body.split('file:///project/src/cache%20%231.ts#L12').length,2);
+  assert(!/private draft|private closing|private rejection|foreign\.ts|target\.ts|other\.ts/.test(body));
+  const result=emptySectionReview({});result.section_recovery.invocation_id='a'.repeat(32);
+  assert(!sectionRecoveryText(result,'/project').includes('file:'));
+  delete result.section_recovery;
+  assert(sectionRecoveryText(result,'/project').includes('could not verify a section'));
+  result.result.admission.admitted=true;
+  assert.equal(sectionRecoveryText(result,'/project'),'');
+  result.result.admission.admitted=false;result.report_sections=[{receipt_id:'1'.repeat(64),markdown:'A checked section'}];
+  assert.equal(sectionRecoveryText(result,'/project'),'');
+  checks.push('empty reviews explain checked failure reasons and link only to bound source locations; existing partial reports stay distinct');
  }
  {
   for(const outcome of ['exhausted','recoverable','timeout']){
@@ -2539,6 +2572,29 @@ function setup(saved={}){
   }
  }
  checks.push('explicit Continue prioritizes the latest unpublished original ask over an auto-restored older successor; confirmed restart binds the intended task and stack cursor, parks older work, preserves old DONE, and cannot resurrect published, foreign-chat or newer requests');
+ {
+  const host=setup(),request=host.deps.request;
+  host.deps.request=async(m,t,emit)=>{
+   if(m.op==='orchestrate'&&m.event==='start'){
+    const phase=(cursor,progress,disposition='continue')=>emit({kind:'workflow',version:1,flow_id:'a'.repeat(32),
+     cursor,state:'SYNTHESIS',disposition,progress});
+    phase('1','Gathering source evidence for the review.');
+    phase('2','Gathering source evidence for the review.');
+    phase('3','Waiting for fresh memory measurements.','wait');
+    phase('4','Waiting for fresh memory measurements.','wait');
+    phase('5','BRIDGE: read a different source range.');
+    phase('6','BRIDGE: read a different source range.');
+    phase('7','Gathering source evidence for the review.');
+   }
+   return request(m,t,emit);
+  };
+  const response=await host.send('auto',[{role:1,content:[new Text('hello')]}]);
+  const shown=response.filter(p=>p instanceof Text).map(p=>p.value.trim());
+  assert.equal(shown.filter(s=>s==='Gathering source evidence for the review.').length,2);
+  assert.equal(shown.filter(s=>s==='Waiting for fresh memory measurements.').length,2);
+  assert.equal(shown.filter(s=>s==='BRIDGE: read a different source range.').length,2);
+  checks.push('generic progress coalesces across consecutive checkpoints while distinct waits and evidence decisions remain visible');
+ }
  {const live=setup();
  class Thinking{constructor(value,id,metadata){this.value=value;this.id=id;this.metadata=metadata;}}
  live.v.LanguageModelThinkingPart=Thinking;
@@ -2822,6 +2878,10 @@ function setup(saved={}){
   const restored={receipt_id:'b'.repeat(64),markdown:'## Reviewed flow\n\nA newly checked source link.'};
   const stale={receipt_id:'c'.repeat(64),markdown:'Outdated cached section'};
   const activity={kind:'report_section',version:1,flow_id:flowId,section:delivered};
+  const finishes=['1','2','3'].map(n=>({kind:'finish',id:n.repeat(32),role:'section_writer',
+   model:'fixture',node_id:'source-review',seq:2,status:'accepted',
+   outcome:{version:1,kind:'draft_prepared',paragraphs:1}}));
+  const firstOutcomes=[];
   let entered,rejectView,response,detachedSection;
   const started=new Promise(resolve=>entered=resolve);
   await first.arm();
@@ -2837,15 +2897,28 @@ function setup(saved={}){
    flow.data.report_completion_markdown='Claim review complete.';
    response={...flow,report_sections:[delivered,stale]};
    emit(activity);
+   emit(finishes[0]);emit(finishes[1]);
    entered();
    return new Promise((_resolve,reject)=>{rejectView=reject;});
   };
   const disconnected=first.provider.provideLanguageModelChatResponse({id:'karma-low'},
    [{role:1,content:[new Text('Review workspace')]}],options,{report:part=>{
     if(part.value?.includes(delivered.markdown))detachedSection=part.value;
+   if(part.value?.includes('Drafted 1 paragraph for checking.'))firstOutcomes.push(part.value);
    }},first.token.token);
   await started;
   assert(detachedSection,'The first section reached chat before the workflow finished');
+  assert.equal(firstOutcomes.length,2);
+  assert(firstOutcomes.every(text=>/<!-- sutra-step:[a-f0-9]{24} -->/.test(text)));
+  assert.notEqual(firstOutcomes[0],firstOutcomes[1],'Identical public outcomes from distinct calls retain distinct display receipts');
+  const axis=require('node:crypto').createHash('sha256').update(options.modelOptions._conversationId).digest('hex');
+  const markers=saved['karma.nativeMemory.v1'].callOutcomes[axis];
+  assert.deepEqual(markers,firstOutcomes.map(text=>text.match(/sutra-step:([a-f0-9]{24})/)[1]));
+  const {NativeMemory}=require('../native_memory'), durable=new NativeMemory({workspaceState:{get:()=>saved['karma.nativeMemory.v1']}});
+  const plain=firstOutcomes[0].split('<!--')[0].trimEnd()+'\n\n';
+  assert.equal(durable.outcomeMarker(axis,ticketId,finishes[0].id,plain),markers[0]);
+  assert.notEqual(durable.outcomeMarker('f'.repeat(64),ticketId,finishes[0].id,plain),markers[0]);
+  assert.notEqual(durable.outcomeMarker(axis,'0'.repeat(32),finishes[0].id,plain),markers[0]);
   first.controller.dispose();
   rejectView(Object.assign(new Error('UI detached; runner retained'),{code:'COORDINATOR_DETACHED'}));
   await assert.rejects(disconnected,/UI detached/);
@@ -2856,6 +2929,7 @@ function setup(saved={}){
    reloaded.deps.resumeRequest=async(ticket,_token,emit)=>{
     assert.equal(ticket.id,ticketId);
     emit(activity);
+    for(const event of finishes)emit(event);
     return structuredClone(response);
    };
    reloaded.deps.request=async m=>{
@@ -2863,7 +2937,7 @@ function setup(saved={}){
     return {...response,report_sections:[delivered,restored],data:undefined};
    };
    reloaded.deps.ackRequest=async()=>{acks++;};
-   const transcript=transcriptRetained?[{role:2,content:[new Text(detachedSection)]}]:[];
+   const transcript=transcriptRetained?[{role:2,content:[new Text(detachedSection+firstOutcomes[0])]}]:[];
    const resumed=await reloaded.send('high',[...transcript,{role:1,content:[new Text('continue')]}],options);
    const body=resumed.map(part=>part.value||'').join('');
    assert.equal(body.split(delivered.markdown).length-1,transcriptRetained?0:1,
@@ -2871,10 +2945,43 @@ function setup(saved={}){
    assert(!body.includes(stale.markdown),'A cached section omitted by current inspection is withheld');
    assert.equal(body.split(restored.markdown).length-1,1);
    assert(body.includes('Claim review complete.'));
+   assert.equal(body.includes(firstOutcomes[0]),!transcriptRetained);
+   assert(body.includes(firstOutcomes[1]),'Restore a distinct call whose identically worded public result is missing');
+   assert.equal(body.split('Drafted 1 paragraph for checking.').length-1,transcriptRetained?2:3);
    assert.equal(inspections,1);assert.equal(acks,1);
    assert.equal(reloaded.calls.length,0);
   }
   checks.push('reloading and switching tier restore unseen verified sections from the current saved workflow without replaying calls or repeating displayed sections');
+  checks.push('fresh chat rendering after reattach restores missing public outcomes and suppresses only the same task and call already visible in the assistant transcript, even with identical wording');
+  const empty=setup(structuredClone(saved));
+  empty.deps.allocateRequest=async()=>{throw Error('Reconnecting must not allocate a review');};
+  empty.deps.resumeRequest=async()=>({...response,report_sections:[],data:emptySectionReview(response.data)});
+  empty.deps.request=async m=>{
+   assert.equal(m.event,'inspect');assert.equal(m.flow_id,flowId);
+   return {...response,report_sections:[],data:undefined};
+  };
+  empty.deps.ackRequest=async()=>{};
+  const resumed=await empty.send('high',[{role:1,content:[new Text('continue')]}],options);
+  const body=resumed.map(part=>part.value||'').join('');
+  assert(body.includes('0 of 3 sections passed source review')&&body.includes('file:///project/src/cache%20%231.ts#L12'));
+  assert(!body.includes('private draft')&&!body.includes('private closing')&&!body.includes('private rejection'));
+  assert.equal(empty.calls.length,0);
+  checks.push('resuming a zero-section review displays the saved source locations without replaying work');
+  const retired=setup(structuredClone(saved));
+  const events=[];
+  retired.deps.resumeRequest=async()=>{throw Object.assign(Error('acknowledged'),{code:'COORDINATOR_RESULT_RETIRED'});};
+  retired.deps.allocateRequest=async()=>{throw Error('A retired zero-section review must not be submitted again');};
+  retired.deps.request=async m=>{
+   assert(['recoverable_review','inspect'].includes(m.event));events.push(m.event);
+   return {...response,state:'DONE',report_sections:[],data:emptySectionReview(response.data),
+    task_stack:{focused:null,open_tasks:[],cursor:'terminal-stack'}};
+  };
+  const replayed=await retired.send('high',[{role:1,content:[new Text('continue')]}],options);
+  const terminalText=replayed.map(part=>part.value||'').join('');
+  assert(terminalText.includes('0 of 3 sections passed source review'));
+  assert.deepEqual(events,['recoverable_review','inspect']);
+  assert.equal(retired.calls.length,0);
+  checks.push('after the runner response retires, the originating chat can still show its checked zero-section outcome and sources from the workflow receipt');
  }
  {
   const saved={},host=setup(saved),options={modelOptions:{_conversationId:'runner-policy-change'}};

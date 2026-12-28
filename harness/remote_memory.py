@@ -91,6 +91,7 @@ def _literal(value):
 
 
 def _probe_script(profile, nonce, cached=None, expected_binding=None):
+    from remote_placement import sample_script
     # Every substituted value comes from the trusted, validated host profile,
     # not the model packet. Never put an API key or raw command line in output.
     return _PS_STAGES + r'''
@@ -137,6 +138,7 @@ else { $modelHash=(Get-FileHash -LiteralPath $modelPath -Algorithm SHA256).Hash.
 $timer.Stop()
 $after=Get-Item -LiteralPath $modelPath -Force
 if (($stamp -join ':') -ne (@($after.Length,$after.LastWriteTimeUtc.Ticks,$after.CreationTimeUtc.Ticks) -join ':')) { throw 'Model changed during identity observation' }
+PLACEMENT_SAMPLE
 Observation-Step 'gpu_inventory'
 $gpuRaw=@(& nvidia-smi --query-gpu=index,uuid,name,driver_version,memory.total,memory.free,memory.used --format=csv,noheader,nounits)
 if ($LASTEXITCODE -ne 0) { throw 'NVIDIA GPU measurement failed' }
@@ -160,7 +162,7 @@ $prefixIsolated=($cacheArgs.Count -eq 1 -and (Read-Argument @('--cache-ram','--c
  $proc.CommandLine -notmatch '(?i)(?:^|\s)--slot[-_]save[-_]path(?==|\s|$)')
 Observation-Step 'reply'
 @{
- version=1;nonce=NONCE;host_id=$env:COMPUTERNAME;boot_id=$os.LastBootUpTime.ToUniversalTime().ToString('o')
+ version=1;nonce=NONCE;placement=$placement;host_id=$env:COMPUTERNAME;boot_id=$os.LastBootUpTime.ToUniversalTime().ToString('o')
  listener=@{address=$listener.LocalAddress;port=[int]$listener.LocalPort;pid=[int]$listener.OwningProcess}
  process=@{pid=[int]$proc.ProcessId;started_at=$proc.CreationDate.ToUniversalTime().ToString('o');executable=$exe.FullName;executable_sha256=$exeHash;
    model_path=(Read-Argument @('--model','-m'));model=(Read-Argument @('--alias','-a'));context_tokens=(Read-Argument @('--ctx-size','-c'));
@@ -174,7 +176,8 @@ Observation-Step 'reply'
 '''.replace('MODEL_PATH', _literal(profile['model_path'])).replace(
         'REMOTE_PORT', str(profile['remote_port'])).replace('GPU_INDEX', str(profile['gpu_index'])).replace(
         'NONCE', _literal(nonce)).replace('CACHE_JSON', _literal(base64.b64encode(canonical(cached).encode()).decode())).replace(
-        'EXPECTED_JSON', _literal(base64.b64encode(canonical(expected_binding).encode()).decode()))
+        'EXPECTED_JSON', _literal(base64.b64encode(canonical(expected_binding).encode()).decode())).replace(
+        'PLACEMENT_SAMPLE', sample_script(profile))
 
 
 
@@ -205,7 +208,11 @@ Observation-Step 'model_stat'
 $file=Get-Item -LiteralPath MODEL_PATH -Force
 if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Model is not a regular file' }
 Observation-Step 'listener'
-$listeners=@(Get-NetTCPConnection -State Listen -LocalPort PORT)
+$listeners=@(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {$_.LocalPort -eq PORT})
+if ($listeners.Count -eq 0) {
+ @{version=1;nonce=NONCE;status='listener_absent';port=PORT} | ConvertTo-Json -Compress
+ return
+}
 if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1') { throw 'One loopback listener is required' }
 Observation-Step 'process'
 $proc=Get-CimInstance Win32_Process -Filter ('ProcessId='+$listeners[0].OwningProcess)
@@ -225,6 +232,12 @@ def _preflight_binding(profile, response, nonce):
     if (not isinstance(response, dict) or type(response.get('version')) is not int or
             response['version'] != 1 or response.get('nonce') != nonce):
         raise InvalidUpdate('Remote size preflight does not match its fresh observation request')
+    if (set(response) == {'version', 'nonce', 'status', 'port'}
+            and response.get('status') == 'listener_absent'
+            and type(response.get('port')) is int and response['port'] == profile['remote_port']):
+        error = InvalidUpdate('The registered remote provider port has no listener.')
+        error.listener_absent = True
+        raise error
     binding = response.get('binding')
     if not isinstance(binding, dict) or set(binding) != {
             'host_id', 'boot_id', 'pid', 'started_at', 'executable_sha256',
@@ -422,7 +435,7 @@ def probe(profile, *, warm_binding=None):
     try:
         if _validate(profile, observed, 1, time.time()) is not None:
             _remember(profile, observed)
-    except (KeyError, TypeError, ValueError, OverflowError):
+    except (KeyError, TypeError, ValueError, OverflowError, InvalidUpdate, OSError):
         pass
     return observed
 
@@ -534,8 +547,12 @@ def _validate(profile, sample, requested_context, now):
         raise ValueError('Remote context pool changed; refresh the configured profile before use')
     if str(process.get('context_tokens')) != str(context):
         raise ValueError('Remote process context differs from the API allocation')
-    if process.get('gpu_layers') != 'all' or process.get('gpu_device') != 'CUDA' + str(profile['gpu_index']):
-        raise ValueError('Remote process does not select the configured CUDA device and full layer offload')
+    if process.get('gpu_device') != 'CUDA' + str(profile['gpu_index']):
+        raise ValueError('Remote process does not select the configured CUDA device')
+    placement = None
+    if process.get('gpu_layers') != 'all':
+        from remote_placement import validate
+        placement = validate(profile, sample)
     gpu_uuid = gpu.get('uuid')
     if (type(gpu.get('index')) is not int or gpu['index'] != profile['gpu_index'] or
             not isinstance(gpu_uuid, str) or _GPU_UUID.fullmatch(gpu_uuid) is None or
@@ -579,7 +596,8 @@ def _validate(profile, sample, requested_context, now):
         raise ValueError('Remote inference activity is unavailable')
     if slot['is_processing']:
         return None
-    return dict(host_id=host, boot_id=boot, pid=pid, started_at=started, executable=executable,
+    return dict(**({'placement_episode': placement['episode'], 'gpu_layers': placement['gpu_layers']}
+                  if placement else {}), host_id=host, boot_id=boot, pid=pid, started_at=started, executable=executable,
                 executable_sha256=exe_hash, gpu_uuid=gpu_uuid,
                 model_sha256=model['sha256'], context_tokens=context,
                 model_file={key: model[key] for key in ('bytes', 'mtime_ticks', 'creation_ticks')})
@@ -601,6 +619,9 @@ def _compact(sample):
               'server': ('models', 'model_path', 'context_tokens', 'total_slots', 'is_sleeping', 'slots')}
     for section, keys in fields.items():
         result[section] = {key: sample[section][key] for key in keys}
+    if sample['process'].get('gpu_layers') != 'all':
+        from remote_placement import compact
+        result['placement'] = compact(sample['placement'])
     if 'prefix_cache_isolated' in sample['process']:
         result['process']['prefix_cache_isolated'] = sample['process']['prefix_cache_isolated'] is True
     return result
@@ -612,7 +633,7 @@ def evaluate(profile, sample, requested_context, *, now=None, adapter=None):
     now = time.time() if now is None else now
     try:
         instance = _validate(profile, sample, requested_context, now)
-    except (KeyError, TypeError, ValueError, OverflowError) as error:
+    except (KeyError, TypeError, ValueError, OverflowError, InvalidUpdate, OSError) as error:
         state = _blocked(str(error)[:300], adapter=adapter)
         state['observation_failure'] = {'stage': 'hardware_validation',
             'error_type': type(error).__name__, 'failure_kind': 'rejected'}
@@ -751,6 +772,8 @@ def _observe(profile, context, *, warm_binding=None):
         state['observation_failure'] = (copy.deepcopy(details) if isinstance(details, dict) else
             {'stage': 'observation_validation', 'error_type': type(error).__name__,
              'failure_kind': 'rejected'})
+        if getattr(error, 'listener_absent', False) and state['observation_failure']['stage'] == 'identity_preflight':
+            state['observation_failure']['listener_absent'] = True
         return state
     return evaluate(profile, sample, context)
 

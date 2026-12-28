@@ -50,7 +50,8 @@ def main():
                 for part in range(4):
                     emit('thinking', identity, part + 2, text='x' * 2048)
                 emit('finish', identity, 6, status='accepted',
-                     usage={'input_tokens': 8, 'output_tokens': 4})
+                     usage={'input_tokens': 8, 'output_tokens': 4},
+                     outcome={'version': 1, 'kind': 'route_selected', 'route': 'workspace'})
             data = dict(request=request, environment=envelope['environment'],
                         worker_pid=os.getpid(), workspace=args.workspace)
             if request.get('response_bytes'):

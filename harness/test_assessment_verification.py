@@ -64,7 +64,8 @@ class ReturnFieldAnalysisTests(unittest.TestCase):
         self.assertEqual(result['status'], 'incomplete')
         self.assertEqual(result['facts'], [{'function':'snapshot', 'guards':['stored'],
             'field':'data.rank', 'preferred':'stored.data.rank', 'fallback':'result.rank',
-            'line':108, 'return_line':104, 'direct':{'data.time':'result.time'}}])
+            'line':108, 'return_line':104, 'direct':{'data.time':'result.time'},
+            'direct_lines':{'data.time':109}}])
         self.assertFalse(result['unresolved'])
         clipped_after_semicolon = self.parse('function get(){ return {rank: a.rank ?? b.rank};')
         self.assertEqual(clipped_after_semicolon['facts'][0]['field'], 'rank')
@@ -84,6 +85,28 @@ class ReturnFieldAnalysisTests(unittest.TestCase):
         self.assertEqual([(f['field'], f['direct']) for f in result['facts']],
                          [('direct', {'removed':'fresh.removed'})])
         self.assertEqual(set(result['unresolved']), {'data.old', 'nested.rank'})
+
+    def test_clipped_neighbor_does_not_hide_a_later_locally_valid_return(self):
+        source = """    return previous;
+  });
+}
+export function assemble(saved) {
+  if (saved) {
+    const live = collect();
+    return { detail: { ...saved, rank: saved.rank ?? live.rank,
+                       time: live.time } };
+  }
+  const next = compute("""
+        result = self.parse(source)
+        self.assertEqual(result['status'], 'incomplete')
+        fact, = result['facts']
+        self.assertEqual((fact['function'], fact['guards'], fact['preferred'], fact['fallback']),
+                         ('assemble', ['saved'], 'saved.rank', 'live.rank'))
+        self.assertEqual((fact['line'], fact['direct_lines']['detail.time']), (107, 108))
+        self.assertFalse(self.parse(source.replace('const live = collect()', 'const live = '))['facts'])
+        with patch.dict('os.environ', KARMA_NODE=NODE):
+            legacy = return_field_analysis({'text': source, 'path': 'x.ts', 'start_line': 101}, scoped=False)
+        self.assertFalse(legacy['facts'])
 
     def test_clipped_property_quotes_asi_and_uncertain_control_flow_cannot_supply_fact(self):
         for source in (

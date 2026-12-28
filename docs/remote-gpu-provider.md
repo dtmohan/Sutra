@@ -131,3 +131,13 @@ This version targets a fixed, already loaded Windows llama.cpp/NVIDIA profile.
 The configured Windows startup task manages server startup. Cold model replacement,
 automatic downloads and general Linux/CUDA fleet management are outside this
 provider's scope.
+
+## Optional RTX cold placement
+
+A saved review can request one alternative placement when its registered endpoint is stopped and the original cold estimate misses the GPU reserve by at most 1,536 MiB. This option requires a separately enrolled owner on the Windows host. The enrollment binds the helper digest to the exact provider profile. The first supported configuration is the validated Qwen3.8-27B Q4_K_M single-slot 64K profile on llama.cpp b12600.
+
+The owner measures whole-board VRAM and CUDA availability together and asks the pinned fitter for a layer count. Before loading, it checks the selected GPU footprint and charges the host for the original cold allocation plus the GPU footprint moved off-device. An occupied endpoint, insufficient host RAM, uncertain measurements or an unsupported fit result leaves the saved review waiting. Retrying a consumed placement ticket for the same saved task reads its result. A resident worker has separate fresh identity and resource checks before each model call.
+
+The Windows owner samples both reserves during the worker's lifetime and terminates its own process if a sample breaches either floor or monitoring fails. A host can experience pressure between samples. Only a waiting task with a valid binding can request a load. Opening Monitor reads the current state.
+
+The operator installs the owner with the matching calibration and user registry via `scripts/remote-placement/provision.py`. Its default action prints the expected identity. `--enable` enrolls the helper and registers an on-demand, limited Windows task. Existing inference tasks, model tiers and the model registry keep their settings. To revoke startup, remove the private `Remote/placement.json` sidecar. After any active review has finished, stop the enrolled owner task to release its model.

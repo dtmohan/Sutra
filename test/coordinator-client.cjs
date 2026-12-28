@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const net = require('node:net');
 const {CoordinatorClient, privateJSON, rpc} = require('../coordinator_client');
 const root = path.resolve(__dirname, '..');
 const checks = [];
@@ -186,9 +187,33 @@ async function emptyBootstrapLock() {
 async function main() {
   await realBridge();
   await detachedRequest();
+  await legacyEventRing();
   await concurrentClients();
   await emptyBootstrapLock();
   console.log(JSON.stringify({passed: true, checks}, null, 2));
+}
+
+async function legacyEventRing() {
+  const subject = fixture(), client = subject.client(), shown = [];
+  const chat = 'c'.repeat(64), id = 'd'.repeat(32);
+  const first = {kind:'finish',id:'1'.repeat(32)}, second = {kind:'finish',id:'2'.repeat(32)};
+  const server = net.createServer(socket=>socket.once('data',raw=>{
+    const msg=JSON.parse(raw);
+    const data=msg.op==='status'?{state:'completed',last_event_seq:9,response:{ok:true}}:{
+      dropped_before:9,last_event_seq:9,events:[{seq:2,event:first},{seq:5,event:second}].filter(row=>row.seq>msg.after),
+      active_calls:[{kind:'start',id:'duplicate'}],report_sections:[]};
+    socket.end(JSON.stringify({ok:msg.id===id&&msg.chat_key===chat,data})+'\n');
+  }));
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  try{
+    const endpoint={port:server.address().port,token:'a'.repeat(64),runtime_hash:'b'.repeat(64),scope:client.scope};
+    const result=await client.wait(endpoint,id,chat,{onActivity:event=>shown.push(event)});
+    assert.equal(result.ok,true);
+    assert.deepEqual(shown,[first,second]);
+    checks.push('Reattaching to an older daemon replays its ordered surviving finishes without duplicate starts and crosses a discarded tail');
+  }finally{
+    await new Promise(resolve=>server.close(resolve));await subject.close();
+  }
 }
 
 main().catch(error => {console.error(error); process.exitCode = 1;});

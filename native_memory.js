@@ -34,21 +34,30 @@ class NativeMemory{
     const id=options?.modelOptions?._conversationId;
     return typeof id==='string'&&id.length>0&&id.length<=512?crypto.createHash('sha256').update(id).digest('hex'):undefined;
   }
-  reportSectionReceipts(axis){
+  displayReceipts(key,axis){
     if(!/^[a-f0-9]{64}$/.test(axis||''))return [];
-    const saved=this.data.reportSections?.[axis];
+    const saved=this.data[key]?.[axis];
     return Array.isArray(saved)?saved:[];
   }
-  async rememberReportSection(axis,id){
+  async rememberDisplayReceipt(key,axis,id,limit){
     if(!/^[a-f0-9]{64}$/.test(axis||''))return;
-    const receipts=this.reportSectionReceipts(axis);
+    const receipts=this.displayReceipts(key,axis);
     if(receipts.includes(id))return;
-    this.data.reportSections??={};
-    delete this.data.reportSections[axis];
-    this.data.reportSections[axis]=[...receipts,id].slice(-128);
-    const axes=Object.keys(this.data.reportSections);
-    if(axes.length>32)delete this.data.reportSections[axes[0]];
+    const bucket=this.data[key]??={};
+    delete bucket[axis];
+    bucket[axis]=[...receipts,id].slice(-limit);
+    const axes=Object.keys(bucket);
+    if(axes.length>32)delete bucket[axes[0]];
     await this.storage?.update(KEY,this.data);
+  }
+  reportSectionReceipts(axis){return this.displayReceipts('reportSections',axis);}
+  rememberReportSection(axis,id){return this.rememberDisplayReceipt('reportSections',axis,id,128);}
+  outcomeReceipts(axis){return this.displayReceipts('callOutcomes',axis);}
+  rememberOutcome(axis,mark){return this.rememberDisplayReceipt('callOutcomes',axis,mark,256);}
+  outcomeMarker(axis,ticket,id,text){
+    if(!/^[a-f0-9]{64}$/.test(axis||'')||!/^[a-f0-9]{32}$/.test(ticket||'')||!/^[a-f0-9]{32}$/.test(id||''))return;
+    return crypto.createHmac('sha256',this.data.secret).update(JSON.stringify(['sutra-step-v1',axis,ticket,id,text]))
+      .digest('hex').slice(0,24);
   }
   taskStack(parent){return parent&&this.data.taskStacks?.[parent];}
   signature(id,axis=this.taskStack(id)){

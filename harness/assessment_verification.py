@@ -40,7 +40,7 @@ def _parse_js(path, text, operation, output_limit):
     return json.loads(output)
 
 
-def return_field_analysis(unit):
+def return_field_analysis(unit, *, scoped=True):
     """Read the precedence of explicit returned fields in a cited JS/TS excerpt."""
     path = Path(unit['path'])
     text = unit['text']
@@ -51,7 +51,7 @@ def return_field_analysis(unit):
     if not os.environ.get('KARMA_NODE'):
         return {'status': 'unavailable', 'facts': [], 'unresolved': []}
     try:
-        result = _parse_js(path, text, 'return_fields', 16384)
+        result = _parse_js(path, text, 'scoped_return_fields' if scoped else 'return_fields', 16384)
     except InvalidUpdate as exc:
         status = 'incomplete' if 'exceeded' in str(exc).lower() else 'unavailable'
         return {'status': status, 'facts': [], 'unresolved': []}
@@ -60,6 +60,7 @@ def return_field_analysis(unit):
     for fact in result['facts']:
         fact['line'] += unit['start_line']
         fact['return_line'] += unit['start_line']
+        fact['direct_lines'] = {key: line + unit['start_line'] for key, line in fact['direct_lines'].items()}
     return result
 
 

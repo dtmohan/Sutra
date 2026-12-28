@@ -250,11 +250,12 @@ def validate_envelope(value, sid, key, *, s=None):
                 or sha(canonical([value['anchor_seq'], row[0], row[1], row[2]])) != row[3]):
             raise InvalidUpdate('Discovery allowance differs from its original audit anchor')
         if value['version'] == ENVELOPE_VERSION:
-            _validate_capacity_anchor(s, sid, value)
+            validated_capacity_plan(s, sid, value)
     return value
 
 
-def _validate_capacity_anchor(s, sid, value):
+def validated_capacity_plan(s, sid, value):
+    """Resolve the checked, immutable downstream holdback for a discovery allowance."""
     from discovery_capacity import MAX_PLAN_BYTES, validate
     anchor = value.get('capacity_plan_anchor')
     if (not isinstance(anchor, dict) or set(anchor) != {'seq', 'hash'}
@@ -279,6 +280,7 @@ def _validate_capacity_anchor(s, sid, value):
     if (plan.get('digest') != value.get('capacity_digest') or not basis
             or value['token_ceiling'] != PHASE_MULTIPLIER * basis['tokens']):
         raise InvalidUpdate('Discovery allowance differs from its initial capacity measurements')
+    return plan
 
 
 def spending(s, sid, records):

@@ -391,7 +391,9 @@ def _material(observed, kind):
     hardware = value.get('hardware') or value.get('blocking_measurement') or {}
     provider = value.get('provider') or {}
     keep = lambda source, keys: {key: source[key] for key in keys if key in source}
-    return {'ready': observed['ready'], 'wait_kind': kind, 'reason': value.get('reason'),
+    return {**({'placement': keep(value['placement'], ('status', 'reason', 'episode', 'profile_hash'))}
+               if 'placement' in value else {}),
+        'ready': observed['ready'], 'wait_kind': kind, 'reason': value.get('reason'),
         'hardware': keep(hardware, ('admitted', 'available', 'decision', 'reason', 'thermal_label')),
         'pressure': (hardware.get('sample') or {}).get('memory_pressure_raw'),
         'provider': keep(provider, ('provider', 'model', 'loaded', 'in_flight', 'slot_available', 'reason')),
@@ -438,7 +440,7 @@ def _record(s, root, observed, kind):
 
 
 def probe(s, root, flow):
-    """Refresh one explicitly eligible blocker; model execution is impossible here."""
+    """Refresh one eligible blocker. A pinned owner can prepare a cold worker, without inference."""
     descriptor = describe(flow)
     bound = {key: copy.deepcopy(descriptor[key]) for key in ('flow_id', 'cursor', 'binding', 'fingerprint')}
     observed = dict(version=VERSION, **bound, ready=False, observed_at=time.time(),
@@ -488,6 +490,15 @@ def probe(s, root, flow):
         observed['observation'] = {'reason': str(error), 'inference_started': False}
         if getattr(error, 'state', None):
             observed['observation']['blocking_measurement'] = error.state
+            from remote_profiles import is_remote, load
+            if is_remote(model) and bound['binding'] and (error.state.get('observation_failure') or {}).get('listener_absent'):
+                from remote_placement import recover_missing
+                try:
+                    placement = recover_missing(load(model), flow['flow_id'], error.state)
+                except (InvalidUpdate, OSError, ValueError) as failed:
+                    placement = {'status': 'blocked', 'reason': str(failed)[:300], 'automatic_inference': False}
+                if placement:
+                    observed['observation']['placement'] = placement
     _record(s, root, observed, descriptor['wait_kind'])
     return observed
 

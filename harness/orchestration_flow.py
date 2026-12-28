@@ -404,6 +404,30 @@ def pending_flows(s,workspace,exclude=None):
         and not m.node(s,nid).get('chat_key')
         and m.state(s,nid) not in m.TERMINAL]
 
+def _public_section_recovery(projection, invocation):
+    """Persist only the host's bounded counters and locations for this result."""
+    if (not isinstance(projection, dict) or projection.get('authority') != 'host_section_review'
+            or not isinstance(invocation, str) or not re.fullmatch('[a-f0-9]{32}', invocation)
+            or projection.get('invocation_id') != invocation):
+        return None
+    counters = ('planned_sections', 'off_topic_paragraphs', 'unsupported_paragraphs', 'inconclusive_sentences')
+    if (any(type(projection.get(k)) is not int or not 0 <= projection[k] < 2**53 for k in counters)
+            or projection['planned_sections'] < 1):
+        return None
+    from repository_tools import normalized
+    locations = []
+    sources = projection.get('sources')
+    for source in sources[:3] if isinstance(sources, list) else ():
+        if not isinstance(source, dict) or type(source.get('line')) is not int or not 1 <= source['line'] < 2**53:
+            continue
+        try:
+            path = normalized(source.get('path'))
+        except InvalidUpdate:
+            continue
+        locations.append({'path': path, 'line': source['line']})
+    return {'authority': 'host_section_review', 'invocation_id': invocation,
+            **{k: projection[k] for k in counters}, 'sources': locations}
+
 def response(s,fid,*,_runner_poll=False,**extra):
     n,data=info(s,fid);history=m.events(s,fid)
     if 'report_sections' in data:
@@ -435,6 +459,16 @@ def response(s,fid,*,_runner_poll=False,**extra):
         for key in ('capability_result','request_notice','local_greeting','browser_result'):
             if key in data:extra.setdefault(key,data[key])
         last = history[-1]
+        terminal = last['data']
+        if (not _runner_poll and 'data' not in extra and last['kind'] == 'WORKFLOW_FINISHED'
+                and terminal.get('observation_delivery') == 'withheld' and terminal.get('report_sections') == []):
+            # Inspect/reload can report the verified outcome without reopening a
+            # draft, fetching a file, spending an inference or duplicating usage.
+            iid = terminal['invocation_id']
+            extra['data'] = {'result': {'invocation_id': iid, 'admission': {'admitted': False, 'errors': []},
+                                        'accepted_output': None}, 'report_sections': []}
+            if projection := _public_section_recovery(terminal.get('section_recovery'), iid):
+                extra['data']['section_recovery'] = projection
         if last['kind']=='ACTION_SETTLED' and data.get('permission', {}).get('operation')=='project_patch':
             from host_actions import project_receipt
             receipt = project_receipt(s,last['data']['action_id'],fid,last['data']['receipt'])
@@ -785,6 +819,7 @@ def _handle_chat(s,meta,workspace,root,req,providers=None):
             if latest:
                 saved = response(s, latest['id'], prompt=latest['prompt'])
                 if (saved.get('action_receipt') or saved.get('browser_result')
+                        or saved.get('data', {}).get('report_sections') == []
                         or (saved.get('recovery') or {}).get('terminal_review')):
                     return dict(saved, **projection)
         return dict(projection['focused_flow'] or {'state':'DONE','flow_id':None},**projection)
@@ -2278,8 +2313,13 @@ def _handle(s,meta,workspace,root,req,providers=None):
         save(root,meta)
         action=(out['result'].get('accepted_output') or {}).get('action',{}).get('kind')
         awaiting=phase=='CODING' and action in ('edit','run_tests','worktree_patch')
+        terminal_report = {'report_sections': out['report_sections']} if 'report_sections' in out else {}
+        if (phase == 'SYNTHESIS' and terminal_report.get('report_sections') == []
+                and out['result']['admission']['admitted'] is False and out['result'].get('accepted_output') is None):
+            if projection := _public_section_recovery(out.get('section_recovery'), out['result']['invocation_id']):
+                terminal_report['section_recovery'] = projection
         move(s,fid,'AWAITING_ACTION' if awaiting else 'DONE','ACTION_PROPOSED' if awaiting else 'WORKFLOW_FINISHED',invocation_id=out['result']['invocation_id'],
              observation_delivery='awaiting_action' if awaiting else 'admitted' if out['result']['admission']['admitted'] else 'withheld',
-             **({'report_sections': out['report_sections']} if 'report_sections' in out else {}))
+             **terminal_report)
         return response(s,fid,data=out)
     raise InvalidUpdate('Workflow needs explicit recovery: '+phase)

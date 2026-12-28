@@ -49,7 +49,7 @@ class ReturnClaims(unittest.TestCase):
                     self.assertIn('`summary.rating` uses `saved.rating` unless that value is null or undefined', note)
                     self.assertIn('cases it uses `calculated.rating`', note)
                     self.assertIn('`summary.timestamp` directly from `calculated.timestamp`', note)
-                    self.assertEqual(sites, {'call': {15}})
+                    self.assertEqual(sites, {'call': {15, 16}})
                     observations.append(note)
             self.assertEqual(len(set(observations)), 1)
             for text in ('The routine computes a fresh rating on every invocation.',
@@ -82,16 +82,47 @@ class ReturnClaims(unittest.TestCase):
             self.assertIsNone(checker.project('The caller recomputes the rating.', ['call']))
 
     def test_reviewed_paragraph_keeps_ordinary_prose_and_never_promotes_a_rejected_claim(self):
+        self.check_published_paragraph(12, 'sectioned', self.unit, rating_line=15)
+
+    def test_checked_return_after_a_clipped_neighbor_links_both_field_assignments(self):
+        unit = dict(self.unit, start_line=31, text='  return queued;\n}\n\n' + SOURCE)
+        self.check_published_paragraph(13, 'full', unit, rating_line=39)
+
+    def test_standalone_return_in_mixed_paragraph_still_uses_exact_source_projection(self):
         if not shutil.which('node'):
             self.skipTest('Node is required for the TypeScript parser')
+        source = {'workspace': '/workspace', 'request': 'Review the return behavior.',
+                  'contract': {'constraints': {'edits_allowed': False}}}
+        plan = {'version': 15, 'draft_mode': 'sectioned', 'sections': [['call'], [], []], 'request_relevance_check': 2}
+        rows = [{'text': t, 'sources': ['call']} for t in (INCORRECT, 'Any result is also written to disk.')]
+        draft = ('writer', 'wr', {'sections': {'0': [{'sentences': rows}]}})
+        packet = _packet(source, self.evidence, plan, 0, 'section_reviewer', 0,
+                         {'input_limit': 16384, 'response_reserve': 256, 'template_reserve': 256}, draft, claim_index=0)
+        entries = {(0, 'section_writer', None): [('writer', 'wr', 'accepted')],
+                   (0, 'section_reviewer', 0): [('reviewer', 'rr', 'accepted')]}
+        ledger = Mock()
+        ledger.load_result.side_effect = [draft[2], {'verdicts': {'0': 'supported_alone', '1': 'contradicted'},
+                                                    'request_relevance': 'directly_answers'}]
+        ledger.db.execute.return_value.fetchone.return_value = [json.dumps(packet)]
+        with patch.dict(os.environ, KARMA_NODE=shutil.which('node')):
+            part = _publication(ledger, 'sid', entries, 0, source, self.evidence, plan)
+        self.assertNotIn(INCORRECT, part['markdown'])
+        self.assertNotIn('written to disk', part['markdown'])
+        self.assertIn('unless that value is null or undefined', part['markdown'])
+        self.assertEqual(part['source_checks'][0]['sources'], {'call': [15, 16]})
+
+    def check_published_paragraph(self, version, mode, unit, *, rating_line):
+        if not shutil.which('node'):
+            self.skipTest('Node is required for the TypeScript parser')
+        evidence = dict(self.evidence, call=unit)
         source = {'workspace': '/workspace', 'request': 'Review the result cache.',
                   'contract': {'constraints': {'edits_allowed': False}}}
-        plan = {'version': 12, 'draft_mode': 'sectioned', 'sections': [['call'], [], []],
+        plan = {'version': version, 'draft_mode': mode, 'sections': [['call'], [], []],
                 'request_relevance_check': 1}
         unchanged = 'The function calls `inspect` before returning the result.'
         sentences = [{'text': t, 'sources': ['call']} for t in (unchanged, INCORRECT)]
         draft = ('writer', 'wr', {'sections': {'0': [{'sentences': sentences}]}})
-        packet = _packet(source, self.evidence, plan, 0, 'section_reviewer', 0,
+        packet = _packet(source, evidence, plan, 0, 'section_reviewer', 0,
                          {'input_limit': 16384, 'response_reserve': 256, 'template_reserve': 256},
                          draft, claim_index=0)
         entries = {(0, 'section_writer', None): [('writer', 'wr', 'accepted')],
@@ -102,15 +133,23 @@ class ReturnClaims(unittest.TestCase):
                 ledger.load_result.side_effect = [draft[2], {'verdicts': {'0': 'supported', '1': outcome},
                                                              'request_relevance': 'directly_answers'}]
                 ledger.db.execute.return_value.fetchone.return_value = [json.dumps(packet)]
-                part = _publication(ledger, 'sid', entries, 0, source, self.evidence, plan)
+                part = _publication(ledger, 'sid', entries, 0, source, evidence, plan)
                 if outcome == 'supported':
                     self.assertIn(unchanged, part['markdown'])
                     self.assertNotIn(INCORRECT, part['markdown'])
                     self.assertIn('if (saved)', part['markdown'])
-                    self.assertIn('summary.ts#L15', part['markdown'])
-                    self.assertIn('summary.ts#L10', part['markdown'])
+                    self.assertIn('summary.ts#L' + str(unit['start_line']), part['markdown'])
+                    self.assertIn('summary.ts#L' + str(rating_line) + ')', part['markdown'])
+                    self.assertIn('`summary.rating` uses `saved.rating` unless that value is null or undefined',
+                                  part['markdown'])
+                    self.assertIn('cases it uses `calculated.rating`', part['markdown'])
+                    self.assertIn('`summary.timestamp` directly from `calculated.timestamp`', part['markdown'])
+                    if version >= 13:
+                        self.assertIn('summary.ts#L' + str(rating_line + 1) + ')', part['markdown'])
+                        self.assertEqual(part['source_checks'][0]['sources'], {'call': [rating_line, rating_line + 1]})
                 else:
                     self.assertIsNone(part['markdown'])
+                    self.assertNotIn('source_checks', part)
 
     def test_recommendation_loses_an_optimization_based_on_the_wrong_branch(self):
         if not shutil.which('node'):
@@ -138,4 +177,23 @@ class ReturnClaims(unittest.TestCase):
         self.assertEqual(part['recommendations'], 1)
         self.assertNotIn('always fresh', str(part['approved_actions']))
         self.assertEqual(part['source_checks'][0]['kind'], 'return_expression')
+
+        # A proposed action and its observable outcome stay together in the new profile.
+        plan.update(version=15, request_relevance_check=2)
+        packet = _packet(source, self.evidence, plan, 2, 'section_reviewer', 0,
+                         {'input_limit': 16384, 'response_reserve': 256, 'template_reserve': 256},
+                         draft, claim_index=0)
+        from section_synthesis import schema
+        props = schema('section_reviewer', packet)['properties']
+        self.assertNotIn('supported_alone', props['verdicts']['properties']['0']['enum'])
+        for first, action, observable in (('insufficient', 'supported', 'supported'),
+                                          ('supported', 'insufficient', 'supported'),
+                                          ('supported', 'supported', 'contradicted')):
+            ledger = Mock()
+            ledger.load_result.side_effect = [draft[2], {'verdicts': {'0': first, '1': 'supported'},
+                'recommendation': action, 'observable_result': observable, 'request_relevance': 'directly_answers'}]
+            ledger.db.execute.return_value.fetchone.return_value = [json.dumps(packet)]
+            held = _publication(ledger, 'sid', entries, 2, source, self.evidence, plan)
+            self.assertIsNone(held['markdown'])
+            self.assertEqual(held['recommendations'], 0)
         self.assertEqual(part['source_checks'][0]['sources'], {'call': [15]})

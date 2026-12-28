@@ -13,6 +13,7 @@ SUMMARY_PROJECTION_PREDECESSOR = 'a0d9d8e3c9660ce67a34333c097795c398591e6ced9ffa
 CONTEXT_PROFILE_PREDECESSOR = '71f4db9dbce5d9152ab2800b402754b4b28cce34b871ac5b8a8c4c705b6eba8f'
 REVIEWER_ADMISSION_PREDECESSOR = 'dbcab6c395d6849875185d46ee1ac1366ee6b2ca200a7f9260bf01c35e4ed9c5'
 REMOTE_CAPACITY_PREDECESSOR = 'c35efdc63a1a8b188c67af4e6384fc7463c0ed7c5df4dea7624e240f4f6f7091'  # 0.57.8
+PLACEMENT_PREDECESSOR = '8af1e714063826c301fa4c155a2bc03fecc2c14c59ae60cafdfdcbb1b7448162'  # 0.61.8
 SECTION_SYNTHESIS_PREDECESSOR = '414d200909aabe0c1b1debf9bea80649f15d2b247a6f0c745e96205839e105bb'  # 0.58.1
 MAPPING_PREDECESSOR = '11abe9a4b00bbc6446b9c2962a0836424063dbd96f80669b857a0dd4371d5933'  # 0.61.2
 SECTION_GATE_PREDECESSOR = '046ceb82feb422b203404bfc112da350df6c6814c54f1dfaf49c373b3ff195e3'  # 0.59.2
@@ -399,10 +400,15 @@ def _reviewer_admission_scope(s, fid, data, *, stop_receipt=None):
 
 
 def _remote_capacity_scope(s, fid, data, *, stop_receipt=None, source_receipt=None):
-    """Carry a pre-dispatch 0.57.8 review into a fresh provider check."""
+    """Preserve a verified read-only review across a pre-dispatch remote stop."""
     import orchestration as machine
     from remote_profiles import is_remote
-    stamp = _scope(s, fid, data, REMOTE_CAPACITY_PREDECESSOR, require_join=False)
+    if not data.get('root_node'):
+        return None
+    predecessor = machine.node(s, data['root_node']).get('binding', {}).get('logic_hash')
+    if predecessor not in (REMOTE_CAPACITY_PREDECESSOR, PLACEMENT_PREDECESSOR):
+        return None
+    stamp = _scope(s, fid, data, predecessor, require_join=False)
     if not stamp:
         return None
     stop = next((event for event in reversed(machine.events(s, fid))
@@ -414,25 +420,36 @@ def _remote_capacity_scope(s, fid, data, *, stop_receipt=None, source_receipt=No
     state = details.get('measurement') or {}
     runtime = state.get('runtime') or {}
     plan = runtime.get('plan') or {}
-    if ((details.get('status'), details.get('resume_phase'), details.get('blocker')) !=
-            ('resource_wait', 'SYNTHESIS', 'model_admission')
+    if ((details.get('status'), details.get('resume_phase')) != ('resource_wait', 'SYNTHESIS')
             or state.get('profile') != 'remote-nvidia-v1' or state.get('provider') != 'remote_llama'
-            or state.get('available') is not True or state.get('admitted') is not False
-            or state.get('decision') not in ('BRIDGE', 'FIN')
+            or state.get('admitted') is not False
             or runtime.get('kind') != 'model_capacity' or runtime.get('inference_started') is not False
             or runtime.get('stage') not in ('remote_admission', 'remote_dispatch')
             or not is_remote(runtime.get('model')) or plan.get('model') != runtime['model']
-            or not plan.get('instance') or plan.get('decision') != state['decision']):
+            or plan.get('decision') != state.get('decision')):
+        return None
+    if predecessor == PLACEMENT_PREDECESSOR:
+        # This predecessor could stop before it had a process identity or memory sample.
+        # The receipt authorizes a fresh inspection only. It cannot admit a model.
+        failure = state.get('observation_failure')
+        if (details.get('blocker') != 'measurement_unavailable' or state.get('decision') != 'BRIDGE'
+                or state.get('available') is not False or state.get('sample') is not None
+                or state.get('model') != runtime['model'] or not isinstance(failure, dict)
+                or failure.get('stage') != 'identity_preflight'
+                or plan != {k: v for k, v in state.items() if k != 'runtime'}):
+            return None
+    elif (details.get('blocker') != 'model_admission' or state.get('available') is not True
+            or state.get('decision') not in ('BRIDGE', 'FIN') or not plan.get('instance')):
         return None
     root = stamp['root']
     if (s.db.execute('SELECT 1 FROM orchestration_nodes WHERE parent_id=? LIMIT 1', (root,)).fetchone()
             or s.db.execute("SELECT 1 FROM invocations WHERE session=? "
                 "AND json_extract(record_json,'$.orchestration.node_id')=? "
                 "AND json_extract(record_json,'$.logic_hash')=? LIMIT 1",
-                (stamp['current']['session'], root, REMOTE_CAPACITY_PREDECESSOR)).fetchone()):
+                (stamp['current']['session'], root, predecessor)).fetchone()):
         return None
     result = dict(stamp, remote_capacity_stop_receipt=stop['receipt'])
-    if not data.get('git_provenance') or source_receipt:
+    if predecessor == PLACEMENT_PREDECESSOR or not data.get('git_provenance') or source_receipt:
         # Some read-only routes did not take a Git snapshot. Their exact paid
         # synthesis preparation supplies the source identity for this handoff.
         node = machine.node(s, root)
